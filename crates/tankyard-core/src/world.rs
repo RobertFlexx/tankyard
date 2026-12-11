@@ -16,6 +16,8 @@ pub struct DamageRecord {
     pub amount: f32,
     pub position: V2,
 }
+pub(crate) type HudKey = (String, EntityId, String);
+
 pub struct World {
     /// Trusted host state; never accepted from input packets or snapshots.
     pub admin_modifiers: BTreeMap<EntityId, crate::administration::Modifiers>,
@@ -24,7 +26,12 @@ pub struct World {
     pub incoming_damage: BTreeMap<EntityId, f32>,
     /// HUD widgets from behavior mods by pack, viewer (0 for everyone) and
     /// widget id. Servers send each player theirs outside snapshots.
-    pub hud: BTreeMap<(String, EntityId, String), tankyard_mods::HudWidget>,
+    pub hud: BTreeMap<HudKey, tankyard_mods::HudWidget>,
+    pub(crate) hud_expiry: BTreeMap<HudKey, u64>,
+    pub(crate) next_mod_menu: u32,
+    pub(crate) mod_defeat_events: Vec<crate::modding::HookEvent>,
+    pub(crate) mod_boss_defeated: bool,
+    pub(crate) mod_shape_destroyed: bool,
     /// Damage dealt during the current tick; never replicated.
     pub damage_log: Vec<DamageRecord>,
     pub bots_frozen: bool,
@@ -116,12 +123,18 @@ pub(crate) const BOSS_CREDIT_TICKS: u64 = 3600;
 impl World {
     /// The HUD widgets one player sees, in a stable order.
     pub fn hud_for(&self, viewer: EntityId) -> Vec<tankyard_mods::HudWidget> {
+        self.visible_widgets(viewer)
+            .map(|(_, widget)| widget.clone())
+            .collect()
+    }
+    pub(crate) fn visible_widgets(
+        &self,
+        viewer: EntityId,
+    ) -> impl Iterator<Item = (&HudKey, &tankyard_mods::HudWidget)> {
         self.hud
             .iter()
-            .filter(|((_, shown_to, _), _)| *shown_to == 0 || *shown_to == viewer)
-            .map(|(_, widget)| widget.clone())
+            .filter(move |((_, shown_to, _), _)| *shown_to == 0 || *shown_to == viewer)
             .take(tankyard_mods::MAX_HUD_SENT)
-            .collect()
     }
     pub fn new(mut config: WorldConfig, content: Content) -> Self {
         if config.rules.validate().is_err() {
@@ -203,6 +216,11 @@ impl World {
             owner_tanks: BTreeMap::new(),
             incoming_damage: BTreeMap::new(),
             hud: BTreeMap::new(),
+            hud_expiry: BTreeMap::new(),
+            next_mod_menu: 1 << 31,
+            mod_defeat_events: Vec::new(),
+            mod_boss_defeated: false,
+            mod_shape_destroyed: false,
             damage_log: Vec::with_capacity(64),
             bots_frozen: false,
             grid: SpatialGrid::new(config.width, config.height),
@@ -279,7 +297,9 @@ impl World {
             base_guard_timers: [0.; 4],
         };
         world.initialize_map();
-        world.initialize_mode();
+        if !world.config.scripted_round {
+            world.initialize_mode();
+        }
         for _ in 0..world.config.target_count {
             world.spawn_target();
         }
@@ -644,26 +664,15 @@ impl World {
         }
         self.config.rules = rules;
         self.config.modded = true;
-        let health: Vec<_> = self
-            .tanks
-            .iter()
-            .map(|tank| {
-                (
-                    tank.id,
-                    if tank.max_health > 0. {
-                        (tank.health / tank.max_health).clamp(0., 1.)
-                    } else {
-                        0.
-                    },
-                )
-            })
-            .collect();
-        for (id, fraction) in health {
-            self.refresh_stats(id, false);
-            if let Some(tank) = self.tanks.iter_mut().find(|tank| tank.id == id) {
-                tank.health = tank.max_health * fraction;
-                tank.respawn_timer = tank.respawn_timer.min(rules.respawn_seconds);
-            }
+        for tank in &mut self.tanks {
+            let fraction = if tank.max_health > 0. {
+                (tank.health / tank.max_health).clamp(0., 1.)
+            } else {
+                0.
+            };
+            Self::refresh_tank_stats(tank, &self.content, rules.health_multiplier, false);
+            tank.health = tank.max_health * fraction;
+            tank.respawn_timer = tank.respawn_timer.min(rules.respawn_seconds);
         }
         Ok(())
     }
@@ -671,7 +680,11 @@ impl World {
         let Some(t) = self.tanks.iter_mut().find(|t| t.id == id) else {
             return;
         };
-        let def = self.content.class(&t.class);
+        Self::refresh_tank_stats(t, &self.content, self.config.rules.health_multiplier, heal);
+    }
+
+    fn refresh_tank_stats(t: &mut Tank, content: &Content, health_multiplier: f32, heal: bool) {
+        let def = content.class(&t.class);
         let old = t.max_health;
         if t.creator_boss {
             t.max_health = crate::creator_boss::HEALTH;
@@ -684,7 +697,7 @@ impl World {
             return;
         }
         t.max_health = 100.
-            * self.config.rules.health_multiplier
+            * health_multiplier
             * stat_scale(t.stats[0])
             * def.map_or(1., |c| c.multipliers[0]);
         t.radius = 22.
@@ -732,6 +745,7 @@ impl World {
     pub fn step_with(&mut self, before: impl FnOnce(&mut Self)) {
         self.events.clear();
         self.damage_log.clear();
+        self.mod_defeat_events.clear();
         self.map_events.clear();
         self.hud_picks.clear();
         std::mem::swap(&mut self.hud_picks, &mut self.picks_in);
@@ -742,7 +756,9 @@ impl World {
         self.tick += 1;
         self.match_state.elapsed += DT;
         self.update_arena_size();
-        self.random_boss_event();
+        if !self.config.scripted_round {
+            self.random_boss_event();
+        }
         self.run_triggers();
         self.sync_map_ui();
         self.update_zones();
@@ -777,7 +793,9 @@ impl World {
             constrain_tank(tank, &self.config, &self.walls);
         }
         self.resolve_deaths();
-        self.update_mode();
+        if !self.config.scripted_round {
+            self.update_mode();
+        }
         self.projectiles
             .retain(|p| p.lifetime > 0. && p.penetration > 0. && p.pos.finite());
         for tank in &mut self.tanks {
@@ -841,6 +859,7 @@ impl World {
                 tank.respawn_timer = (tank.respawn_timer - DT).max(0.);
                 if tank.respawn_timer <= 0.
                     && (tank.bot || tank.input.ability || self.config.mode == Mode::Infection)
+                    && !self.config.scripted_respawns
                     && !(self.config.mode == Mode::Survival && tank.lives == 0)
                     && self.config.mode != Mode::CoopPve
                 {
@@ -924,24 +943,29 @@ impl World {
             self.event(EventKind::PocketEject, pos, id, 0, team);
         }
         for id in respawns {
-            if let Some(index) = self.tanks.iter().position(|t| t.id == id) {
-                let tank = &self.tanks[index];
-                let pos = self.spawn_position(tank.team, tank.radius, id);
-                let t = &mut self.tanks[index];
-                t.alive = true;
-                t.pos = pos;
-                t.vel = V2::ZERO;
-                t.input = PlayerInput::default();
-                t.protection = self.config.spawn_protection;
-                t.spawn_immunity = t.protection > 0.0;
-                t.health = t.max_health;
-                t.pocket = 0.;
-                t.pocket_echoes.clear();
-                t.rift_shots = 0;
-                t.rift_armed = 0.;
-                t.cooldowns.clear();
-            }
+            self.respawn_down_tank(id);
         }
+    }
+    pub(crate) fn respawn_down_tank(&mut self, id: EntityId) {
+        let Some(index) = self.tanks.iter().position(|t| t.id == id && !t.alive) else {
+            return;
+        };
+        let tank = &self.tanks[index];
+        let pos = self.spawn_position(tank.team, tank.radius, id);
+        let t = &mut self.tanks[index];
+        t.alive = true;
+        t.pos = pos;
+        t.vel = V2::ZERO;
+        t.input = PlayerInput::default();
+        t.protection = self.config.spawn_protection;
+        t.spawn_immunity = t.protection > 0.;
+        t.health = t.max_health;
+        t.pocket = 0.;
+        t.pocket_echoes.clear();
+        t.rift_shots = 0;
+        t.rift_armed = 0.;
+        t.cooldowns.fill(0.);
+        t.respawn_timer = 0.;
     }
     fn update_targets(&mut self) {
         self.wall_index.sync(&self.walls);
@@ -1576,6 +1600,18 @@ impl World {
                 .map_or(0, |c| c.0);
             self.reward_contributors(id, killer, xp, xp);
             self.event(EventKind::Destroy, pos, id, xp, 0);
+            if self.mod_shape_destroyed && self.mod_defeat_events.len() < 512 {
+                self.mod_defeat_events.push(crate::modding::HookEvent {
+                    target: id,
+                    value: xp as f32,
+                    ..crate::modding::HookEvent::new(
+                        tankyard_mods::Trigger::ShapeDestroyed,
+                        killer,
+                        pos,
+                        self.tick,
+                    )
+                });
+            }
         }
         // A whole Sunderworm never simply dies: it tears in two.
         self.tear_dying_worms();
@@ -1606,6 +1642,18 @@ impl World {
                 .get(&id)
                 .and_then(|c| c.iter().max_by(|a, b| a.2.cmp(&b.2)))
                 .map_or(0, |c| c.0);
+            if completes_encounter && self.mod_boss_defeated && self.mod_defeat_events.len() < 576 {
+                self.mod_defeat_events.push(crate::modding::HookEvent {
+                    target: id,
+                    value: kind as u32 as f32,
+                    ..crate::modding::HookEvent::new(
+                        tankyard_mods::Trigger::BossDefeated,
+                        killer,
+                        pos,
+                        self.tick,
+                    )
+                });
+            }
             // A boss fight runs for a minute or more, so everyone who helped
             // in the last one counts, not only the last few seconds.
             let reward = BOSS_REWARD * kind.bounty();

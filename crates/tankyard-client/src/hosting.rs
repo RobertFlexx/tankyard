@@ -92,12 +92,12 @@ pub fn lan_address(port: u16) -> Option<String> {
 pub fn settings(
     server: &CommunityServer,
     world: WorldConfig,
-    mods: Vec<PathBuf>,
+    mods: Vec<tankyard_mods::PackSource>,
     difficulty: &str,
 ) -> Result<ServerSettings, String> {
     let mods = mods
         .into_iter()
-        .map(std::path::absolute)
+        .map(tankyard_mods::PackSource::into_absolute)
         .collect::<std::io::Result<_>>()
         .map_err(|e| format!("Could not resolve a mod path: {e}"))?;
     // Bans and logs use the server's relative defaults, inside `server_dir`.

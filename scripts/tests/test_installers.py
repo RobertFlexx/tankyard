@@ -244,8 +244,9 @@ os.execv({shutil.which("tar")!r}, [{shutil.which("tar")!r}, *sys.argv[1:]])
     def test_workshop_examples_and_captions_are_in_the_release_archive(self):
         with tarfile.open(self.archive, "r:gz") as archive:
             files = {member.name for member in archive.getmembers()}
-        for name in ("night_works", "switchyard", "arcade_hall"):
+        for name in ("night_works", "switchyard", "arcade_hall", "overdrive_rally"):
             self.assertTrue(any(path.endswith(f"/mods/{name}/mod.json") for path in files), name)
+        self.assertTrue(any(path.endswith("/mods/overdrive_rally/main.lua") for path in files))
         self.assertTrue(any(path.endswith("/docs/physics-tutorial.md") for path in files))
         self.assertTrue(any(path.endswith("/docs/physics-tutorial.vtt") for path in files))
         self.assertFalse(any(path.endswith(".mp4") for path in files), "videos stay outside installer payloads")

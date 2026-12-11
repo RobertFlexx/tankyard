@@ -143,9 +143,18 @@ pub struct Plugins {
 
 impl Plugins {
     pub fn load(paths: &[PathBuf]) -> Self {
+        let sources: Vec<_> = paths
+            .iter()
+            .cloned()
+            .map(tankyard_mods::PackSource::Local)
+            .collect();
+        Self::load_sources(&sources)
+    }
+
+    pub fn load_sources(sources: &[tankyard_mods::PackSource]) -> Self {
         let mut plugins = Self::default();
-        for path in paths {
-            match Plugin::load(path) {
+        for source in sources {
+            match Plugin::load(source) {
                 Ok(Some(plugin)) => plugins.plugins.push(plugin),
                 Ok(None) => {}
                 Err(error) => plugins.errors.push(error),
@@ -181,8 +190,8 @@ impl Plugins {
 }
 
 impl Plugin {
-    fn load(path: &std::path::Path) -> Result<Option<Self>, String> {
-        let (manifest, pack) = tankyard_mods::read_pack(path)?;
+    fn load(source: &tankyard_mods::PackSource) -> Result<Option<Self>, String> {
+        let (manifest, pack) = source.read()?;
         if manifest.editor.is_empty() {
             return Ok(None);
         }

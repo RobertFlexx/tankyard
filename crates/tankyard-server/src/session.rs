@@ -14,7 +14,7 @@ impl LocalSession {
             .expect("built-in session rules must be valid")
     }
     pub fn with_mods(
-        config: WorldConfig,
+        mut config: WorldConfig,
         bot_count: usize,
         mut loaded: tankyard_mods::LoadedMods,
     ) -> Result<Self, String> {
@@ -32,6 +32,16 @@ impl LocalSession {
             tankyard_mods::validate_hooks(&behavior.hooks, &loaded.bundle.content)?;
         }
         loaded.bundle.validate()?;
+        if let Some(round) = loaded.scripted_round {
+            config.mode = match round.teams {
+                0 => tankyard_core::Mode::Ffa,
+                2 => tankyard_core::Mode::TwoTeams,
+                4 => tankyard_core::Mode::FourTeams,
+                _ => return Err("scripted rounds use 0, 2, or 4 teams".into()),
+            };
+            config.scripted_round = true;
+            config.scripted_respawns = round.manual_respawns;
+        }
         let mut world = World::with_bundle(config, &loaded.bundle)?;
         for i in 0..bot_count.min(128) {
             world.add_player(&format!("Vector {:02}", i + 1), true);
@@ -72,14 +82,115 @@ impl LocalSession {
         if !self.world.bots_frozen {
             self.bots.update(&mut self.world);
         }
+        let reported = self.mods.errors.len();
         self.world.step_with(|world| self.mods.before_step(world));
         self.mods.after_step(&mut self.world);
+        for error in &self.mods.errors[reported..] {
+            log::warn!("Mod {error}");
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn overdrive_rally_owns_the_round_and_runs_the_authored_ui() {
+        let path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../mods/overdrive_rally");
+        let pack = tankyard_mods::PackFiles::read(&path).unwrap();
+        assert_eq!(
+            tankyard_mods::scan::scan_pack(&pack).verdict(),
+            tankyard_mods::scan::Verdict::Clean
+        );
+        let checked = tankyard_mods::PackSource::Reviewed {
+            path,
+            digest: pack.content_digest(),
+        };
+        let loaded = tankyard_lua::load_sources(&[checked]).unwrap();
+        let mut game = LocalSession::with_mods(
+            WorldConfig {
+                mode: tankyard_core::Mode::BossRush,
+                time_limit: 10.,
+                target_count: 0,
+                spawn_protection: 0.,
+                dynamic_arena: false,
+                ..WorldConfig::default()
+            },
+            0,
+            loaded,
+        )
+        .unwrap();
+        let pilot = game.world.add_player("Cyan", false);
+        let friend = game.world.add_player("Violet", false);
+        assert_eq!(game.world.config.mode, tankyard_core::Mode::TwoTeams);
+        assert!(game.world.config.scripted_round && game.world.config.scripted_respawns);
+        assert!(
+            game.world.bosses.is_empty(),
+            "the default Boss Rush must not start"
+        );
+        game.step();
+        let first = game.world.hud_for(pilot);
+        assert!(first.iter().any(|w| w.text.contains("KO: 1 | Sentinel")));
+        let board = first.iter().find(|w| w.board.is_some()).unwrap();
+        let foreign_toast = game
+            .world
+            .hud_for(friend)
+            .into_iter()
+            .find(|w| w.board.is_none())
+            .unwrap();
+        assert_ne!(
+            foreign_toast.menu,
+            first.iter().find(|w| w.board.is_none()).unwrap().menu
+        );
+        assert!(game.world.choose(pilot, board.menu, 3));
+        game.world.tanks[0].health = -1.;
+        for _ in 0..122 {
+            game.step();
+        }
+        assert!(
+            game.world.tanks[0].alive,
+            "the scripted timer respawned the player, errors: {:?}",
+            game.mods.errors,
+        );
+        assert!(
+            game.world
+                .hud_for(pilot)
+                .iter()
+                .any(|w| w.title == "Rally Rules")
+        );
+        for _ in 0..3500 {
+            game.step();
+        }
+        assert_eq!(game.world.config.rules.movement_multiplier, 1.35);
+        assert!(
+            game.world
+                .bosses
+                .iter()
+                .any(|boss| boss.kind == tankyard_core::BossKind::Sentinel)
+        );
+        for _ in 0..3600 {
+            game.step();
+        }
+        assert!(game.world.match_state.finished);
+        assert!(
+            game.world
+                .hud_for(pilot)
+                .iter()
+                .any(|w| w.title == "Round complete")
+        );
+        assert!(game.mods.errors.is_empty(), "{:?}", game.mods.errors);
+        let restored = tankyard_protocol::decode_snapshot(
+            &tankyard_protocol::encode_snapshot(&game.world.snapshot()).unwrap(),
+        )
+        .unwrap();
+        assert!(restored.match_state.finished);
+        assert_eq!(
+            restored.config.mode_name.as_deref(),
+            Some("Overdrive Rally")
+        );
+    }
     #[test]
     fn packs_without_rule_profiles_keep_the_configured_physics() {
         let mut config = WorldConfig::default();

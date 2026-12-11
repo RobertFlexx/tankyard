@@ -25,6 +25,7 @@ impl Menu {
             "Refresh",
             s,
         ) {
+            crate::mod_library::refresh();
             self.mods_scanned = false;
             self.catalog_stale = true;
         }
@@ -60,6 +61,8 @@ impl Menu {
         if !self.mods_scanned {
             self.mods_scanned = true;
             self.mod_review = None;
+            self.mod_review_scroll = 0;
+            self.mod_trust = false;
             self.mod_viewer = None;
             self.mod_entries = crate::mod_library::discover();
             self.mod_icons.clear();
@@ -219,7 +222,8 @@ impl Menu {
             let selected = self.mod_selected == index;
             let switch = Rect::new(r.right() - 58.0 * s, r.y + 15.0 * s, 46.0 * s, 26.0 * s);
             // The switch sits on the row, so it gets first claim on a click.
-            let switched = entry.error.is_none() && contains(switch) && take_click();
+            let can_switch = enabled || entry.error.is_none();
+            let switched = can_switch && contains(switch) && take_click();
             // An outline marks the selection, keeping status colors readable.
             if button(r, "", false, true, s) {
                 self.mod_selected = index;
@@ -259,7 +263,7 @@ impl Menu {
                 12.0 * s,
                 if entry.error.is_some() { RED } else { color },
             );
-            if entry.error.is_none() {
+            if can_switch {
                 draw_switch(switch, enabled, s);
             }
             if switched {
@@ -267,6 +271,7 @@ impl Menu {
                 if !enabled && !entry.approved(settings) {
                     self.mod_review = Some(index);
                     self.mod_trust = false;
+                    self.mod_review_scroll = 0;
                 } else {
                     toggle = Some(index);
                 }
@@ -297,7 +302,7 @@ impl Menu {
     /// A pack's icon, or a tile with its initial when it has none.
     pub(super) fn mod_icon(&mut self, index: usize, rect: Rect, s: f32) {
         let entry = &self.mod_entries[index];
-        let key = format!("{}#{}", entry.path, entry.digest);
+        let key = format!("{}#{}", entry.path.display(), entry.digest);
         if let Some(data) = &entry.icon
             && !self.mod_icons.contains_key(&key)
         {
@@ -585,14 +590,14 @@ impl Menu {
         let mut view_files = false;
         let path_room = pw - if removable { 530.0 } else { 420.0 } * s;
         label(
-            &fitted_label(&entry.path, 11.0 * s, path_room),
+            &fitted_label(&entry.path.to_string_lossy(), 11.0 * s, path_room),
             px,
             footer + 22.0 * s,
             11.0 * s,
             muted_color(),
         );
         if removable {
-            let confirming = self.mod_remove.as_deref() == Some(entry.path.as_str());
+            let confirming = self.mod_remove.as_deref() == Some(entry.path.as_path());
             if small_button(
                 Rect::new(r.right() - 520.0 * s, footer, 102.0 * s, 34.0 * s),
                 if confirming { "Confirm" } else { "Remove" },
@@ -649,25 +654,27 @@ impl Menu {
         ) {
             self.mod_review = Some(index);
             self.mod_trust = false;
+            self.mod_review_scroll = 0;
         }
         // Packs that still need confirmation say so instead of looking safe.
-        let needs_review = !enabled && !entry.approved(settings);
+        let needs_review = entry.error.is_none() && !entry.approved(settings);
         if button(
             Rect::new(r.right() - 162.0 * s, footer, 140.0 * s, 34.0 * s),
-            if enabled {
-                "Disable"
-            } else if needs_review {
+            if needs_review {
                 "Review & enable"
+            } else if enabled {
+                "Disable"
             } else {
                 "Enable"
             },
             !enabled && !needs_review,
-            entry.error.is_none(),
+            entry.error.is_none() || enabled,
             s * 0.78,
         ) {
-            if !enabled && !entry.approved(settings) {
+            if needs_review {
                 self.mod_review = Some(index);
                 self.mod_trust = false;
+                self.mod_review_scroll = 0;
             } else {
                 self.toggle_mod(settings, index);
             }
@@ -683,8 +690,9 @@ impl Menu {
         if let Some(index) = self.mod_review
             && let Some(entry) = self.mod_entries.get(index)
         {
-            let panel_w = (720.0 * s).min(screen_width() - 48.0 * s);
-            let panel_h = (470.0 * s).min(screen_height() - 160.0 * s);
+            let s = s.min(screen_width() / 420.).min(screen_height() / 350.);
+            let panel_w = (720.0 * s).min(screen_width() - 24.0 * s);
+            let panel_h = (470.0 * s).min(screen_height() - 24.0 * s);
             let r = Rect::new(
                 (screen_width() - panel_w) * 0.5,
                 (screen_height() - panel_h) * 0.5,
@@ -715,14 +723,12 @@ impl Menu {
             );
             label(title, r.x + 20.0 * s, r.y + 62.0 * s, 14.0 * s, color);
             let summary = match verdict {
-                Verdict::Clean => {
-                    "Nothing in this pack tries to use system commands, files, native code or hidden data."
-                }
+                Verdict::Clean => "The scan found no findings that need approval.",
                 Verdict::Review => {
                     "Some contents are unusual for a game mod. The sandbox still blocks system access, but check that you expected them."
                 }
                 Verdict::Dangerous => {
-                    "The sandbox blocks these attempts, but a pack that makes them was probably written to cause harm. Only continue if you fully trust its author."
+                    "Some files contain code or programs intended for access outside the sandbox. Review the findings and confirm only if you trust the author."
                 }
             };
             let mut ly = wrap(
@@ -735,6 +741,32 @@ impl Menu {
             ) + 8.0 * s;
             let footer = r.bottom() - 62.0 * s;
             let findings = &entry.report.findings;
+            let needs_approval = !entry.approved(settings);
+            let needs_trust = verdict == Verdict::Dangerous && needs_approval;
+            let end = footer - if needs_trust { 44. * s } else { 10. * s };
+            let row_height = 20. * s;
+            let room = ((end - ly) / row_height).floor().max(1.) as usize;
+            let visible = if findings.len() > room {
+                room.saturating_sub(1).max(1)
+            } else {
+                room
+            };
+            let max_offset = findings.len().saturating_sub(visible);
+            if self.mod_viewer.is_none() && interactive() {
+                let wheel = if contains(r) { mouse_wheel().1 } else { 0. };
+                if wheel > 0. {
+                    self.mod_review_scroll = self.mod_review_scroll.saturating_sub(3);
+                } else if wheel < 0. {
+                    self.mod_review_scroll = self.mod_review_scroll.saturating_add(3);
+                }
+                if is_key_pressed(KeyCode::PageUp) {
+                    self.mod_review_scroll = self.mod_review_scroll.saturating_sub(visible);
+                }
+                if is_key_pressed(KeyCode::PageDown) {
+                    self.mod_review_scroll = self.mod_review_scroll.saturating_add(visible);
+                }
+            }
+            self.mod_review_scroll = self.mod_review_scroll.min(max_offset);
             let mut open_finding = None;
             if findings.is_empty() {
                 label(
@@ -745,18 +777,7 @@ impl Menu {
                     muted_color(),
                 );
             }
-            for finding in findings {
-                if ly + 20.0 * s
-                    > footer
-                        - (if verdict == Verdict::Dangerous {
-                            30.0
-                        } else {
-                            0.0
-                        }) * s
-                {
-                    label("…", r.x + 20.0 * s, ly + 10.0 * s, 13.0 * s, muted_color());
-                    break;
-                }
+            for finding in findings.iter().skip(self.mod_review_scroll).take(visible) {
                 let (tag, tint) = match finding.severity {
                     Severity::Danger => ("DANGER", RED),
                     Severity::Warning => ("REVIEW", warm_text_color()),
@@ -787,10 +808,31 @@ impl Menu {
                     12.0 * s,
                     text_color(),
                 );
-                ly += 20.0 * s;
+                ly += row_height;
             }
-            let enabled = entry.enabled(settings);
-            let needs_trust = verdict == Verdict::Dangerous && !entry.approved(settings);
+            if max_offset > 0 {
+                label(
+                    &format!(
+                        "Findings {}–{} of {} · Scroll or use PgUp / PgDn",
+                        self.mod_review_scroll + 1,
+                        self.mod_review_scroll + visible,
+                        findings.len()
+                    ),
+                    r.x + 20. * s,
+                    ly + 12. * s,
+                    12. * s,
+                    muted_color(),
+                );
+            }
+            if let Some(error) = &entry.error {
+                label(
+                    &fitted_label(error, 12. * s, r.w - 150. * s),
+                    r.x + 145. * s,
+                    r.bottom() - 25. * s,
+                    12. * s,
+                    RED,
+                );
+            }
             if needs_trust {
                 crate::ui::toggle(
                     Rect::new(r.x + 20.0 * s, footer - 34.0 * s, r.w - 40.0 * s, 30.0 * s),
@@ -807,25 +849,23 @@ impl Menu {
             ) {
                 self.mod_review = None;
             }
-            if !enabled
+            if (!entry.enabled(settings) || needs_approval)
                 && entry.error.is_none()
                 && button(
                     Rect::new(r.right() - 220.0 * s, by, 200.0 * s, 36.0 * s),
-                    if verdict == Verdict::Clean {
+                    if !needs_approval {
                         "Enable"
                     } else {
                         "Enable anyway"
                     },
-                    verdict == Verdict::Clean,
+                    !needs_approval,
                     !needs_trust || self.mod_trust,
                     s * 0.85,
                 )
             {
-                if verdict != Verdict::Clean && !settings.approved_mods.contains(&entry.digest) {
-                    settings.approved_mods.push(entry.digest.clone());
-                }
+                let entry = entry.clone();
                 self.mod_review = None;
-                self.toggle_mod(settings, index);
+                self.change_mod(settings, &entry, true, true);
             }
             if is_key_pressed(KeyCode::Escape) && self.mod_viewer.is_none() {
                 self.mod_review = None;
@@ -870,46 +910,58 @@ impl Menu {
         let Some(entry) = self.mod_entries.get(index) else {
             return;
         };
-        let Some(id) = entry.id().map(str::to_owned) else {
-            return;
-        };
-        let previous = settings.enabled_mods.clone();
-        if let Some(staff) = &entry.staff {
-            // Staff packs never load into a match; they only lock or unlock tools.
-            if settings.enabled_mods.contains(&id) {
-                settings.enabled_mods.retain(|e| e != &id);
-                crate::credentials::lock(staff.identity);
-                self.staff_changed = true;
-                self.info = format!("{} locked and disabled.", staff.identity.title());
-            } else {
-                settings.enabled_mods.push(id);
-                self.staff_unlock = true;
-                self.info.clear();
-            }
-            self.error.clear();
-            let _ = settings.save();
-            return;
-        }
-        if settings.enabled_mods.contains(&id) {
-            settings.enabled_mods.retain(|e| e != &id);
-        } else if settings.enabled_mods.len() >= tankyard_mods::MAX_MODS {
-            self.error = "At most 16 packs can be enabled at once.".into();
-            return;
-        } else {
-            settings.enabled_mods.push(id);
-        }
-        let ready = crate::mod_library::ready_paths(settings);
-        match crate::mod_library::load(&ready.paths) {
-            Ok(loaded) => {
-                self.maps = loaded.bundle.maps;
-                self.map = self.map.min(self.maps.len().saturating_sub(1));
+        let entry = entry.clone();
+        self.change_mod(settings, &entry, !entry.enabled(settings), false);
+    }
+
+    pub(super) fn change_mod(
+        &mut self,
+        settings: &mut Settings,
+        entry: &crate::mod_library::Entry,
+        enable: bool,
+        confirmed: bool,
+    ) -> bool {
+        self.info.clear();
+        let result = crate::mod_library::prepare_activation(settings, entry, enable, confirmed)
+            .and_then(|(mut next, loaded, ready)| {
+                next.save()
+                    .map_err(|err| format!("Could not save the mod selection: {err}"))?;
+                *settings = next;
+                Ok((loaded, ready))
+            });
+        match result {
+            Ok((loaded, ready)) => {
+                if settings.session_mods.is_none() {
+                    self.maps = loaded.bundle.maps;
+                    self.map = self.map.min(self.maps.len().saturating_sub(1));
+                    self.catalog_stale = true;
+                }
                 self.held_mods(&ready.held, ready.missing);
-                self.info.clear();
-                let _ = settings.save();
+                if let Some(staff) = &entry.staff {
+                    if enable {
+                        self.staff_unlock = true;
+                    } else {
+                        crate::credentials::lock(staff.identity);
+                        self.staff_changed = true;
+                    }
+                }
+                self.info = if settings.session_mods.is_some() {
+                    format!("Saved {} for the next launch without --mod.", entry.name())
+                } else if enable {
+                    format!("Enabled {}.", entry.name())
+                } else {
+                    format!("Disabled {}.", entry.name())
+                };
+                true
             }
             Err(error) => {
-                settings.enabled_mods = previous;
-                self.error = error;
+                self.error = format!("{}: {error}", entry.name());
+                if confirmed {
+                    crate::mod_library::refresh();
+                    self.mods_scanned = false;
+                    self.preview_review = false;
+                }
+                false
             }
         }
     }
@@ -934,28 +986,21 @@ impl Menu {
                 let clean = entry.verdict() == tankyard_mods::scan::Verdict::Clean;
                 let id = entry.id().unwrap_or_default().to_owned();
                 let room = settings.enabled_mods.len() < tankyard_mods::MAX_MODS;
-                self.info = if clean && (entry.enabled(settings) || room) {
-                    if !entry.enabled(settings) {
-                        settings.enabled_mods.push(id.clone());
-                        let _ = settings.save();
-                    }
-                    if entry.staff.is_some() {
-                        self.staff_unlock = true;
-                        format!("Added {}. Enter its password to unlock it.", entry.name())
-                    } else {
-                        format!("Added and enabled {}. It passed review.", entry.name())
-                    }
-                } else if clean {
-                    format!(
-                        "Added {}. Disable another pack to enable it (16 at most).",
-                        entry.name()
-                    )
+                if clean && (entry.enabled(settings) || room) {
+                    self.change_mod(settings, &entry, true, false);
                 } else {
-                    format!(
-                        "Added {}. Review its findings before enabling it.",
-                        entry.name()
-                    )
-                };
+                    self.info = if clean {
+                        format!(
+                            "Added {}. Disable another pack to enable it (16 at most).",
+                            entry.name()
+                        )
+                    } else {
+                        format!(
+                            "Added {}. Review its findings before enabling it.",
+                            entry.name()
+                        )
+                    };
+                }
                 self.mod_focus = Some(id);
                 self.mods_scanned = false;
                 self.catalog_stale = true;

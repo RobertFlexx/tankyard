@@ -13,7 +13,7 @@ pub mod presentation;
 pub mod project;
 pub mod scan;
 pub mod staff;
-pub use pack::PackFiles;
+pub use pack::{PackFiles, PackSource};
 pub use presentation::Presentation;
 
 /// Wire version of validated game data and of JSON-only manifests.
@@ -284,9 +284,13 @@ pub enum Trigger {
     MapEvent,
     /// A player picked a choice from one of the pack's widgets.
     Choice,
+    BossSpawn,
+    /// The last living part of a boss encounter was defeated.
+    BossDefeated,
+    ShapeDestroyed,
 }
 impl Trigger {
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 16] = [
         Self::Tick,
         Self::Spawn,
         Self::Kill,
@@ -300,6 +304,9 @@ impl Trigger {
         Self::Damage,
         Self::MapEvent,
         Self::Choice,
+        Self::BossSpawn,
+        Self::BossDefeated,
+        Self::ShapeDestroyed,
     ];
     pub fn name(self) -> &'static str {
         match self {
@@ -316,6 +323,9 @@ impl Trigger {
             Self::Damage => "damage",
             Self::MapEvent => "map_event",
             Self::Choice => "choice",
+            Self::BossSpawn => "boss_spawn",
+            Self::BossDefeated => "boss_defeated",
+            Self::ShapeDestroyed => "shape_destroyed",
         }
     }
     pub fn from_name(name: &str) -> Option<Self> {
@@ -456,12 +466,25 @@ pub enum Effect {
     },
     /// Remove the actor's projectiles, or every non-guardian projectile for actor 0.
     ClearProjectiles,
+    /// Replace the current round's physics, progression, and respawn rules.
+    SetMatchRules {
+        rules: GameRules,
+    },
+    /// Respawn a downed tank in a scripted round.
+    Respawn,
+    /// Remove a shape, wild boss, or non-guardian projectile by entity ID.
+    Despawn {
+        entity: u64,
+    },
     /// Show or change a HUD widget on the actor's screen (everyone's for
     /// actor 0); without a widget, remove it.
     Hud {
         id: String,
         #[serde(default)]
         widget: Option<HudWidget>,
+        /// Seconds to keep the widget visible; omit to leave it up.
+        #[serde(default)]
+        duration: Option<f32>,
     },
     /// Fire the map's On signal triggers on `channel` (1 to 255).
     MapSignal {
@@ -633,12 +656,20 @@ impl Effect {
                 finite_range(*seconds, 0.0, 30.0)
             }
             Self::SetVelocity { velocity } => vector(*velocity, -2000.0, 2000.0),
-            Self::Kill | Self::ClearProjectiles => true,
+            Self::SetMatchRules { rules } => return rules.validate(),
+            Self::Despawn { entity } => (1..(1 << 53)).contains(entity),
+            Self::Kill | Self::ClearProjectiles | Self::Respawn => true,
             Self::SetScore { score } => *score <= 1_000_000_000,
             Self::SetTeamScore { team, score } => (1..=4).contains(team) && *score <= 1_000_000,
             Self::SpawnBoss { boss } => display_text(boss, 48),
-            Self::Hud { id, widget } => {
-                identifier(id) && widget.as_ref().is_none_or(HudWidget::valid)
+            Self::Hud {
+                id,
+                widget,
+                duration,
+            } => {
+                identifier(id)
+                    && widget.as_ref().is_none_or(HudWidget::valid)
+                    && duration.is_none_or(|time| widget.is_some() && finite_range(time, 0.25, 60.))
             }
             Self::MapSignal { channel } => (1..=tankyard_content::MAP_CHANNELS).contains(channel),
             Self::MapCounter { counter, value, .. } => {
@@ -796,17 +827,26 @@ pub struct ScriptDefinitions {
     pub maps: Vec<MapDef>,
     pub rules: Option<GameRules>,
     pub mode_name: Option<String>,
+    pub scripted_round: Option<ScriptedRound>,
     pub textures: Vec<TextureData>,
     pub presentation: Presentation,
 }
 /// Runs a script pack's definition phase. Supplied by the script runtime.
 pub type DefineScripts<'a> =
     dyn FnMut(&ModInfo, &ScriptPack, &Content) -> Result<ScriptDefinitions, String> + 'a;
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScriptedRound {
+    /// 0, 2, or 4 teams. The script supplies objectives and wins.
+    pub teams: u8,
+    pub manual_respawns: bool,
+}
 #[derive(Clone, Debug)]
 pub struct LoadedMods {
     pub bundle: GameBundle,
     pub behaviors: Vec<LoadedMod>,
     pub rules_override: bool,
+    pub scripted_round: Option<ScriptedRound>,
     /// Local interface styling; not part of the bundle sent to players.
     pub presentation: Presentation,
     /// The decoded `menu.background` image, also kept local.
@@ -818,6 +858,7 @@ impl Default for LoadedMods {
             bundle: GameBundle::builtin(),
             behaviors: vec![],
             rules_override: false,
+            scripted_round: None,
             presentation: Presentation::default(),
             menu_background: None,
         }
@@ -883,15 +924,24 @@ pub fn parse_manifest(pack: &PackFiles) -> Result<Manifest, String> {
 /// supplied sandboxed runtime; nothing here executes downloaded code.
 pub fn load_with(
     paths: &[PathBuf],
+    define: Option<&mut DefineScripts<'_>>,
+) -> Result<LoadedMods, String> {
+    let sources: Vec<_> = paths.iter().cloned().map(PackSource::Local).collect();
+    load_sources(&sources, define)
+}
+
+pub fn load_sources(
+    sources: &[PackSource],
     mut define: Option<&mut DefineScripts<'_>>,
 ) -> Result<LoadedMods, String> {
-    if paths.len() > MAX_MODS {
+    if sources.len() > MAX_MODS {
         return Err("at most 16 mods can be enabled".into());
     }
-    let mut manifests = Vec::with_capacity(paths.len());
+    let mut manifests = Vec::with_capacity(sources.len());
     let mut ids = HashSet::new();
-    for path in paths {
-        let (manifest, pack) = read_pack(path)?;
+    for source in sources {
+        let path = source.path();
+        let (manifest, pack) = source.read()?;
         if manifest.staff.is_some() {
             return Err(format!(
                 "{}: staff credential packs unlock tools in the game client and carry no game content",
@@ -969,6 +1019,14 @@ pub fn load_with(
         }
         manifests.push((manifest, textures, scripts, menu_background));
     }
+    for (manifest, ..) in &manifests {
+        if let Some(missing) = manifest.dependencies.iter().find(|id| !ids.contains(*id)) {
+            return Err(format!(
+                "{} requires the enabled pack {missing}.",
+                manifest.name
+            ));
+        }
+    }
     let mut result = LoadedMods::default();
     let mut installed = HashSet::new();
     while !manifests.is_empty() {
@@ -976,7 +1034,14 @@ pub fn load_with(
             .iter()
             .position(|(m, ..)| m.dependencies.iter().all(|d| installed.contains(d)))
         else {
-            return Err("mod dependency is missing or cyclic".into());
+            return Err(format!(
+                "Circular dependencies among: {}.",
+                manifests
+                    .iter()
+                    .map(|(m, ..)| m.id.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
         };
         let (manifest, textures, scripts, mut background) = manifests.remove(index);
         let mut info = ModInfo {
@@ -992,6 +1057,7 @@ pub fn load_with(
             maps: manifest.maps,
             rules: manifest.rules,
             mode_name: manifest.mode_name,
+            scripted_round: None,
             textures,
             presentation: Presentation {
                 menu: manifest.menu.unwrap_or_default(),
@@ -1015,6 +1081,17 @@ pub fn load_with(
             }
             if scripted.mode_name.is_some() {
                 definitions.mode_name = scripted.mode_name;
+            }
+            if let Some(round) = scripted.scripted_round {
+                if !matches!(round.teams, 0 | 2 | 4) {
+                    return Err(format!("{}: scripted rounds use 0, 2, or 4 teams", info.id));
+                }
+                if result.scripted_round.replace(round).is_some() {
+                    return Err(format!(
+                        "{}: enable only one pack that defines a scripted round",
+                        info.id
+                    ));
+                }
             }
             if let Some(file) = scripted.presentation.menu.background.as_deref() {
                 background = Some(

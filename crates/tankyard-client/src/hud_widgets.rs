@@ -73,6 +73,7 @@ struct Layout {
     cells: Vec<Rect>,
     board_scale: f32,
     corner: f32,
+    stripe: f32,
     /// Where a pointer leaves the frame and which way it points, while a
     /// widget that points the way has its pin out of view.
     toward: Option<(Vec2, Vec2)>,
@@ -84,6 +85,11 @@ struct Layout {
 struct Memory {
     seen: HashMap<u64, Seen>,
     frame: u64,
+    drag: Option<Drag>,
+}
+struct Drag {
+    key: u64,
+    grab: Vec2,
 }
 struct Seen {
     since: f64,
@@ -92,10 +98,13 @@ struct Seen {
     /// The widget as it last showed, for its exit.
     widget: HudWidget,
     gone: Option<f64>,
+    /// Local placement in screen coordinates normalized to the window.
+    position: Option<Vec2>,
 }
 thread_local! {
     /// One for each [`Layer`].
     static MEMORY: RefCell<[Memory; 2]> = RefCell::new(Default::default());
+    static ROUND: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
 }
 
 /// Which widgets a call draws: those pinned over the arena, which sit under
@@ -109,6 +118,13 @@ pub enum Layer {
 /// A new match must not inherit another match's widget animations.
 pub fn clear() {
     MEMORY.with(|memory| *memory.borrow_mut() = Default::default());
+    ROUND.with(|round| round.set(None));
+}
+
+pub fn sync_round(round: u32) {
+    if ROUND.with(|current| current.replace(Some(round))) != Some(round) {
+        MEMORY.with(|memory| *memory.borrow_mut() = Default::default());
+    }
 }
 
 /// A widget's identity on screen: where it sits and how. A widget that
@@ -496,6 +512,7 @@ fn layout_at(
         choices,
         cells,
         board_scale,
+        stripe,
         corner: if pill {
             full_height * 0.5
         } else if banner {
@@ -985,16 +1002,13 @@ fn entrance(enter: HudEnter, t: f32, x: f32, scale: f32) -> (f32, f32, Vec2) {
 fn paint(
     widget: &HudWidget,
     screen: Rect,
-    scale: f32,
+    l: &Layout,
     opacity: f32,
-    grow: f32,
-    nudge: Vec2,
     progress: f32,
     time: f64,
     pointer: Option<Vec2>,
     pinned: Option<Pinned>,
 ) -> Option<u8> {
-    let l = animated_layout(widget, screen, scale, grow, nudge, pinned);
     let scale = l.scale;
     // A pinned widget out of view draws nothing.
     if !l.frame.overlaps(&screen) {
@@ -1117,7 +1131,7 @@ fn paint(
             }
         }
         if widget.style == HudStyle::Card {
-            for piece in hud_skin::side_band(frame, shape, l.corner, 5. * scale * grow) {
+            for piece in hud_skin::side_band(frame, shape, l.corner, l.stripe) {
                 hud_skin::fill(&piece, fade(accent, 1.), fade(accent, 1.));
             }
         }
@@ -1155,6 +1169,22 @@ fn paint(
             }
         } else {
             hud_skin::border(frame, shape, l.corner, widget.border, edge, edge_color);
+        }
+    }
+    if draggable(widget) {
+        let grip = drag_grip(l);
+        let strength = if pointer.is_some_and(|at| grip.contains(at)) {
+            0.95
+        } else {
+            0.55
+        };
+        for x in [-1., 0., 1.] {
+            draw_circle(
+                grip.center().x + x * 4. * scale,
+                grip.center().y,
+                1.1 * scale,
+                fade(text_color, strength),
+            );
         }
     }
     let lettering = hud_skin::settle(
@@ -1311,6 +1341,35 @@ fn animated_layout(
     laid
 }
 
+fn draggable(widget: &HudWidget) -> bool {
+    widget.menu != 0 && widget.style == HudStyle::Card && !widget.pinned() && widget.opacity >= 0.2
+}
+
+fn drag_grip(layout: &Layout) -> Rect {
+    let frame = layout.frame;
+    let width = (48. * layout.scale).min(frame.w);
+    let height = (10. * layout.scale).min(frame.h * 0.25);
+    Rect::new(frame.center().x - width * 0.5, frame.y, width, height)
+}
+
+fn drag_position(frame: Rect, screen: Rect, position: Vec2, scale: f32) -> Vec2 {
+    let margin = (10. * scale).min(screen.w.min(screen.h) * 0.1);
+    let low = vec2(screen.x + margin, screen.y + margin);
+    let high = vec2(
+        screen.right() - margin - frame.w,
+        screen.bottom() - margin - frame.h,
+    );
+    (vec2(screen.x, screen.y) + position * vec2(screen.w, screen.h)).clamp(low, high.max(low))
+}
+
+fn place_dragged(layout: &mut Layout, screen: Rect, position: Option<Vec2>) {
+    if let Some(position) = position {
+        let by = drag_position(layout.frame, screen, position, layout.scale)
+            - vec2(layout.frame.x, layout.frame.y);
+        offset(layout, by);
+    }
+}
+
 /// Draw the widgets of `layer` this player sees, with entrances and exits,
 /// pinned ones where `place` finds them. With `pointing`, the pointer
 /// lights choices and a click picks one. Returns a pick: the menu and the
@@ -1335,6 +1394,63 @@ pub fn draw(
         memory.frame += 1;
         let frame = memory.frame;
         let dt = get_frame_time().min(0.1);
+        let window = vec2(screen.w.max(1.), screen.h.max(1.));
+        if !arena {
+            if let Some(drag) = &memory.drag
+                && let Some(point) = pointer
+                && is_mouse_button_down(MouseButton::Left)
+                && widgets
+                    .iter()
+                    .any(|widget| draggable(widget) && identity(widget) == drag.key)
+                && let Some(seen) = memory.seen.get_mut(&drag.key)
+            {
+                seen.position = Some(point / window - drag.grab);
+            } else {
+                memory.drag = None;
+            }
+        }
+        let mut click_target = None;
+        if let Some(point) = pointer
+            && memory.drag.is_none()
+            && ui::clicked()
+        {
+            // Draw order and hit testing agree when two panels overlap.
+            for widget in widgets
+                .iter()
+                .rev()
+                .filter(|widget| widget.pinned() == arena)
+            {
+                if !(draggable(widget) || widget.pickable()) {
+                    continue;
+                }
+                let key = identity(widget);
+                let Some(seen) = memory.seen.get_mut(&key) else {
+                    continue;
+                };
+                if !calm && now - seen.since < ENTER_SECONDS {
+                    continue;
+                }
+                let Some(pinned) = anchor(widget, place) else {
+                    continue;
+                };
+                let mut laid = layout(widget, screen, s, 1., pinned);
+                place_dragged(&mut laid, screen, seen.position);
+                if !laid.frame.contains(point) {
+                    continue;
+                }
+                if draggable(widget) && drag_grip(&laid).contains(point) && ui::take_click() {
+                    let top = vec2(laid.frame.x, laid.frame.y);
+                    seen.position = Some(top / window);
+                    memory.drag = Some(Drag {
+                        key,
+                        grab: (point - top) / window,
+                    });
+                } else {
+                    click_target = Some(key);
+                }
+                break;
+            }
+        }
         for widget in widgets.iter().filter(|widget| widget.pinned() == arena) {
             // A hidden or departed tank must not leave a marker behind.
             let Some(pinned) = anchor(widget, place) else {
@@ -1349,6 +1465,7 @@ pub fn draw(
                 progress: target,
                 widget: widget.clone(),
                 gone: None,
+                position: None,
             });
             if seen.gone.is_some() {
                 // Back before its exit ended: show it again at once.
@@ -1371,16 +1488,25 @@ pub fn draw(
             };
             let side = pinned.map_or(widget.x, |pinned| pinned.at.x / screen.w.max(1.));
             let (opacity, grow, nudge) = entrance(widget.enter, t, side, s);
+            let mut laid = animated_layout(widget, screen, s, grow, nudge, pinned);
+            if draggable(widget) {
+                place_dragged(&mut laid, screen, seen.position);
+                if memory.drag.as_ref().is_some_and(|drag| drag.key == key) {
+                    seen.position = Some(vec2(laid.frame.x, laid.frame.y) / window);
+                }
+            } else {
+                seen.position = None;
+            }
+            let pointing_here =
+                t >= 1. && memory.drag.is_none() && (!ui::clicked() || click_target == Some(key));
             let pick = paint(
                 widget,
                 screen,
-                s,
+                &laid,
                 opacity,
-                grow,
-                nudge,
                 seen.progress,
                 now,
-                if t >= 1. { pointer } else { None },
+                if pointing_here { pointer } else { None },
                 pinned,
             );
             if let Some(option) = pick
@@ -1408,13 +1534,13 @@ pub fn draw(
                 return false;
             }
             if seen.widget.valid() {
+                let mut laid = layout(&seen.widget, screen, s, 1., pinned);
+                place_dragged(&mut laid, screen, seen.position);
                 paint(
                     &seen.widget,
                     screen,
-                    s,
+                    &laid,
                     1. - t,
-                    1.,
-                    Vec2::ZERO,
                     seen.progress,
                     now,
                     None,
@@ -1445,24 +1571,43 @@ pub fn captures_layer_pointer(
     }
     let pointer = crate::ui_layout::pointer();
     let screen = Rect::new(0., 0., screen_width(), screen_height());
+    if layer != Some(Layer::Arena)
+        && is_mouse_button_down(MouseButton::Left)
+        && MEMORY.with(|memory| {
+            memory.borrow()[0].drag.as_ref().is_some_and(|drag| {
+                widgets
+                    .iter()
+                    .any(|widget| draggable(widget) && identity(widget) == drag.key)
+            })
+        })
+    {
+        return true;
+    }
     widgets
         .iter()
         .filter(|widget| layer.is_none_or(|layer| widget.pinned() == (layer == Layer::Arena)))
-        .filter(|widget| widget.pickable())
+        .filter(|widget| widget.pickable() || draggable(widget))
         .any(|widget| {
             anchor(widget, place).is_some_and(|pinned| {
-                let rest = layout(widget, screen, s, 1., pinned);
-                if rest.frame.contains(pointer) {
+                let (age, position) = MEMORY.with(|memory| {
+                    memory.borrow()[usize::from(widget.pinned())]
+                        .seen
+                        .get(&identity(widget))
+                        .map_or((ENTER_SECONDS, None), |seen| {
+                            (get_time() - seen.since, seen.position)
+                        })
+                });
+                let mut rest = layout(widget, screen, s, 1., pinned);
+                place_dragged(&mut rest, screen, position);
+                let hits = |layout: &Layout| {
+                    (widget.pickable() && layout.frame.contains(pointer))
+                        || (draggable(widget) && drag_grip(layout).contains(pointer))
+                };
+                if hits(&rest) {
                     return true;
                 }
                 // The entrance can put a menu outside its resting frame.
                 // Clicking it while it slides in must not fire the gun.
-                let age = MEMORY.with(|memory| {
-                    memory.borrow()[usize::from(widget.pinned())]
-                        .seen
-                        .get(&identity(widget))
-                        .map_or(ENTER_SECONDS, |seen| get_time() - seen.since)
-                });
                 let t = if ui::reduced_motion() {
                     1.
                 } else {
@@ -1470,9 +1615,7 @@ pub fn captures_layer_pointer(
                 };
                 let side = pinned.map_or(widget.x, |pin| pin.at.x / screen.w.max(1.));
                 let (_, grow, nudge) = entrance(widget.enter, t, side, s);
-                animated_layout(widget, screen, s, grow, nudge, pinned)
-                    .frame
-                    .contains(pointer)
+                t < 1. && hits(&animated_layout(widget, screen, s, grow, nudge, pinned))
             })
         })
 }
@@ -1544,13 +1687,12 @@ pub fn preview(
     } else {
         entrance(widget.enter, enter, side, scale)
     };
+    let laid = animated_layout(widget, frame, scale, grow, nudge, pinned);
     paint(
         widget,
         frame,
-        scale,
+        &laid,
         opacity,
-        grow,
-        nudge,
         widget.progress.unwrap_or(progress),
         get_time(),
         pointer,
@@ -1562,6 +1704,26 @@ pub fn preview(
 mod tests {
     use super::*;
 
+    #[test]
+    fn dragged_cards_stay_on_screen_after_a_resize() {
+        let large = Rect::new(0., 0., 1920., 1080.);
+        let small = Rect::new(0., 0., 800., 600.);
+        let card = Rect::new(0., 0., 320., 150.);
+        assert_eq!(
+            drag_position(card, large, vec2(0.5, 0.25), 1.),
+            vec2(960., 270.)
+        );
+        assert_eq!(
+            drag_position(card, small, vec2(0.5, 0.25), 1.),
+            vec2(400., 150.)
+        );
+        assert_eq!(
+            drag_position(card, small, vec2(0.99, -0.5), 2.),
+            vec2(460., 20.)
+        );
+        let big = Rect::new(0., 0., 1000., 700.);
+        assert_eq!(drag_position(big, small, Vec2::ONE, 1.), vec2(10., 10.));
+    }
     #[test]
     fn edge_markers_reserve_hud_controls_without_inverting_in_small_windows() {
         let bounds = marker_bounds(Rect::new(0., 0., 1280., 800.), 1.);

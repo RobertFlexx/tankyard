@@ -212,7 +212,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         settings.allow_sandbox = true;
     }
     if !args.mods.is_empty() {
-        settings.mods = args.mods;
+        settings.mods = args.mods.into_iter().map(Into::into).collect();
     }
     if !args.public_addresses.is_empty() {
         settings.public_addresses = args.public_addresses;

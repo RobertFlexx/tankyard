@@ -1,7 +1,6 @@
 use crate::{NetError, ServerSettings, UdpServer};
 use std::{
     net::SocketAddr,
-    path::PathBuf,
     sync::{
         Arc, Mutex,
         mpsc::{self, SyncSender},
@@ -21,7 +20,7 @@ enum HostCommand {
 /// with the leader's next `ConfigureParty`, all together or not at all.
 #[derive(Clone, Debug, Default)]
 pub struct PartyPlan {
-    pub mods: Vec<PathBuf>,
+    pub mods: Vec<tankyard_mods::PackSource>,
     pub boss_rush: Vec<tankyard_core::BossKind>,
 }
 

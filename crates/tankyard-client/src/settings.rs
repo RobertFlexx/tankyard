@@ -397,8 +397,17 @@ impl Settings {
         let mut seen = std::collections::HashSet::new();
         self.enabled_mods.retain(|p| seen.insert(p.clone()));
         self.enabled_mods.truncate(tankyard_mods::MAX_MODS);
-        self.approved_mods
-            .retain(|digest| digest.len() == 32 && digest.bytes().all(|b| b.is_ascii_hexdigit()));
+        let mut approved = std::collections::HashSet::new();
+        self.approved_mods.retain_mut(|digest| {
+            // Old approvals are still read so migration can bind them to
+            // the SHA-256 of the matching installed pack.
+            let valid = tankyard_mods::PackFiles::valid_digest(digest)
+                || (digest.len() == 32 && digest.bytes().all(|b| b.is_ascii_hexdigit()));
+            if valid {
+                digest.make_ascii_lowercase();
+            }
+            valid && approved.insert(digest.clone())
+        });
         let excess = self.approved_mods.len().saturating_sub(128);
         self.approved_mods.drain(..excess);
         self.community_server.clean();

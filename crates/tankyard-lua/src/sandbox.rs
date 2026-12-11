@@ -613,7 +613,7 @@ impl Sandbox {
     pub fn install_require(&self, sources: Arc<BTreeMap<String, String>>) -> mlua::Result<()> {
         let lua = &self.lua;
         let cache = lua.create_table()?;
-        lua.set_named_registry_value("tankyard_modules", cache)?;
+        let loading = lua.create_table()?;
         let bytecode = self.bytecode.clone();
         let require = lua.create_function(move |lua, name: String| {
             if name.is_empty()
@@ -626,13 +626,12 @@ impl Sandbox {
                     "invalid module name {name:?}"
                 )));
             }
-            let cache: Table = lua.named_registry_value("tankyard_modules")?;
+            if loading.raw_get::<bool>(name.as_str())? {
+                return Err(mlua::Error::RuntimeError(format!(
+                    "module {name:?} requires itself"
+                )));
+            }
             match cache.raw_get::<Value>(name.as_str())? {
-                Value::Boolean(false) => {
-                    return Err(mlua::Error::RuntimeError(format!(
-                        "module {name:?} requires itself"
-                    )));
-                }
                 Value::Nil => {}
                 loaded => return Ok(loaded),
             }
@@ -647,10 +646,12 @@ impl Sandbox {
                 })?;
             let source =
                 crate::compat::luau_source(&file, &source).map_err(mlua::Error::RuntimeError)?;
-            cache.raw_set(name.as_str(), false)?;
-            let value: Value = bytecode
+            loading.raw_set(name.as_str(), true)?;
+            let result = bytecode
                 .load(lua, &format!("@{file}"), &source)
-                .call(name.as_str())?;
+                .call::<Value>(name.as_str());
+            loading.raw_set(name.as_str(), Value::Nil)?;
+            let value = result?;
             let value = if value.is_nil() {
                 Value::Boolean(true)
             } else {

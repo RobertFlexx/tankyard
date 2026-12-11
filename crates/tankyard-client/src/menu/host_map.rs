@@ -196,19 +196,22 @@ impl Menu {
     /// packed fresh from its project and loads last.
     pub fn host_setup(
         &self,
-        mut mods: Vec<PathBuf>,
-    ) -> Result<(WorldConfig, Vec<PathBuf>), String> {
+        mut mods: Vec<tankyard_mods::PackSource>,
+    ) -> Result<(WorldConfig, Vec<tankyard_mods::PackSource>), String> {
         let mut config = self.config();
         if let Some(saved) = &self.host_map {
             // An exported copy of the same map would clash with it.
-            mods.retain(|path| crate::mod_library::inspect(path).id() != Some(saved.id.as_str()));
+            mods.retain(|source| {
+                crate::mod_library::inspect(source.path()).id() != Some(saved.id.as_str())
+            });
             if mods.len() >= tankyard_mods::MAX_MODS {
                 return Err(format!(
                     "Hosting {} needs a free pack slot: disable one of your 16 packs in Mods.",
                     saved.name
                 ));
             }
-            mods.push(saved.pack_into(&crate::hosting::server_dir().join("maps"))?);
+            let path = saved.pack_into(&crate::hosting::server_dir().join("maps"))?;
+            mods.push(crate::mod_library::inspect(&path).source());
             config.map = saved.id.clone();
         }
         Ok((config, mods))
@@ -568,6 +571,7 @@ impl Menu {
                     }
                 }
                 if small_button(at(2), "Refresh", s) {
+                    crate::mod_library::refresh();
                     self.pack_maps = None;
                     self.mods_scanned = false;
                     self.catalog_stale = true;
@@ -632,9 +636,20 @@ impl Menu {
                     }
                     PackState::Ready | PackState::Enabled => {
                         if state == PackState::Ready {
-                            settings.enabled_mods.push(pack);
-                            if let Err(error) = settings.save() {
-                                log::warn!("Cannot save the enabled packs: {error}");
+                            if settings.session_mods.is_some() {
+                                self.error = "Add the map's pack using --mod for this run.".into();
+                                return Action::None;
+                            }
+                            let Some(entry) = crate::mod_library::discover()
+                                .into_iter()
+                                .find(|entry| entry.id() == Some(&pack))
+                            else {
+                                self.error =
+                                    format!("Could not find {pack_name}. Refresh the pack list.");
+                                return Action::None;
+                            };
+                            if !self.change_mod(settings, &entry, true, false) {
+                                return Action::None;
                             }
                             self.pack_maps = None;
                         }
@@ -675,7 +690,7 @@ mod tests {
             size: (3600., 2600.),
         };
         let pack = saved.pack_into(&maps).unwrap();
-        let loaded = crate::mod_library::load(std::slice::from_ref(&pack)).unwrap();
+        let loaded = crate::mod_library::load(&[pack.clone().into()]).unwrap();
         assert!(loaded.bundle.maps.iter().any(|map| map.id == "test_yard"));
         // Packing again replaces the copy and leaves nothing half written.
         saved.pack_into(&maps).unwrap();

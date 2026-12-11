@@ -77,7 +77,7 @@ pub struct ServerSettings {
     /// survives process restarts when the configuration is saved.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rules_override: Option<tankyard_mods::GameRules>,
-    pub mods: Vec<std::path::PathBuf>,
+    pub mods: Vec<tankyard_mods::PackSource>,
 }
 impl Default for ServerSettings {
     fn default() -> Self {
@@ -303,7 +303,7 @@ impl ServerSettings {
             )));
         }
         if self.mods.len() > tankyard_mods::MAX_MODS
-            || self.mods.iter().any(|p| p.as_os_str().len() > 512)
+            || self.mods.iter().any(|p| p.path().as_os_str().len() > 512)
         {
             return Err(NetError("invalid mod directory list".into()));
         }
@@ -397,7 +397,7 @@ impl ServerSettings {
         let maps = if self.mods.is_empty() {
             tankyard_content::builtin_maps()
         } else {
-            tankyard_lua::load(&self.mods)
+            tankyard_lua::load_sources(&self.mods)
                 .map_err(NetError)?
                 .bundle
                 .maps
@@ -505,6 +505,21 @@ pub fn difficulty_from_name(name: &str) -> Result<Difficulty, String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn config_accepts_old_paths_and_round_trips_reviewed_packs() {
+        let mut config: super::ServerSettings = toml::from_str("mods = [\"legacy\"]").unwrap();
+        assert_eq!(
+            config.mods,
+            [tankyard_mods::PackSource::Local("legacy".into())]
+        );
+        config.mods.push(tankyard_mods::PackSource::Reviewed {
+            path: "mods/new".into(),
+            digest: format!("sha256:{}", "1a".repeat(32)),
+        });
+        let saved = toml::to_string_pretty(&config).unwrap();
+        let restored: super::ServerSettings = toml::from_str(&saved).unwrap();
+        assert_eq!(restored.mods, config.mods);
+    }
     #[test]
     fn a_boss_rush_lineup_reads_from_names_and_survives_a_save() {
         use tankyard_core::BossKind::{Prism, SiegeEngine, Trapper};

@@ -220,7 +220,7 @@ impl UdpServer {
             crate::access::Access::new(settings.server_id.clone(), settings.access_file.clone())
                 .map_err(NetError)?;
         let chat = crate::chat::Chat::new(settings.kind, settings.chat_enabled);
-        let loaded_mods = tankyard_lua::load(&settings.mods).map_err(NetError)?;
+        let loaded_mods = tankyard_lua::load_sources(&settings.mods).map_err(NetError)?;
         let mut session = LocalSession::with_mods(
             settings.world.clone(),
             settings.desired_bots(0),
@@ -1523,7 +1523,7 @@ impl UdpServer {
         {
             return Err(NetError("That is too much for one party round.".into()));
         }
-        let loaded = tankyard_lua::load(&plan.mods).map_err(NetError)?;
+        let loaded = tankyard_lua::load_sources(&plan.mods).map_err(NetError)?;
         self.party_plan = Some((plan, loaded));
         Ok(())
     }
@@ -1552,7 +1552,7 @@ impl UdpServer {
     }
     pub fn reload_mods(&mut self) -> Result<(), NetError> {
         self.party_plan = None;
-        let loaded = tankyard_lua::load(&self.settings.mods).map_err(NetError)?;
+        let loaded = tankyard_lua::load_sources(&self.settings.mods).map_err(NetError)?;
         let mut candidate = LocalSession::with_mods(
             self.settings.world.clone(),
             self.settings.bot_count,

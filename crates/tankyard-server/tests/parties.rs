@@ -669,7 +669,7 @@ fn preparing_a_hosted_party_is_acknowledged_without_starting_a_round() {
     ));
     let refused = host
         .plan_party_async(PartyPlan {
-            mods: vec![missing],
+            mods: vec![missing.into()],
             boss_rush: Vec::new(),
         })
         .unwrap();
@@ -750,7 +750,7 @@ fn a_leader_brings_a_new_map_and_boss_lineup_to_a_running_party() {
     assert!(
         server
             .plan_party(PartyPlan {
-                mods: vec![root.join("nothing_here")],
+                mods: vec![root.join("nothing_here").into()],
                 boss_rush: Vec::new(),
             })
             .is_err()
@@ -761,7 +761,7 @@ fn a_leader_brings_a_new_map_and_boss_lineup_to_a_running_party() {
     let before = leader.player_round.unwrap();
     server
         .plan_party(PartyPlan {
-            mods: vec![root.clone()],
+            mods: vec![root.clone().into()],
             boss_rush: vec![BossKind::Trapper, BossKind::Prism],
         })
         .unwrap();

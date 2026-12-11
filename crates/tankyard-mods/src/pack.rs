@@ -1,6 +1,7 @@
 //! Bounded mod pack sources. A pack is a directory or a `.zip` archive; both
 //! become the same in-memory file map after names, sizes, entry kinds and
 //! totals are validated. Nothing is extracted to disk and nothing is executed.
+use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashSet},
     io::Read,
@@ -15,6 +16,56 @@ pub const MAX_ARCHIVE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_ENTRIES: usize = 1024;
 const MAX_DEPTH: usize = 8;
 const MAX_NAME_BYTES: usize = 200;
+
+/// A host's explicitly configured pack path, or a client-reviewed pack
+/// pinned to the exact contents it reviewed. The string form preserves
+/// existing dedicated server configuration files.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+pub enum PackSource {
+    Local(PathBuf),
+    Reviewed { path: PathBuf, digest: String },
+}
+
+impl PackSource {
+    pub fn path(&self) -> &Path {
+        match self {
+            Self::Local(path) | Self::Reviewed { path, .. } => path,
+        }
+    }
+
+    pub fn into_absolute(self) -> std::io::Result<Self> {
+        Ok(match self {
+            Self::Local(path) => Self::Local(std::path::absolute(path)?),
+            Self::Reviewed { path, digest } => Self::Reviewed {
+                path: std::path::absolute(path)?,
+                digest,
+            },
+        })
+    }
+
+    pub fn read(&self) -> Result<(crate::Manifest, PackFiles), String> {
+        let path = self.path();
+        let pack = PackFiles::read(path)?;
+        if let Self::Reviewed { digest, .. } = self
+            && !pack.content_digest().eq_ignore_ascii_case(digest)
+        {
+            return Err(format!(
+                "{} changed since review. Refresh Mods and review it before loading.",
+                path.display()
+            ));
+        }
+        let manifest =
+            crate::parse_manifest(&pack).map_err(|e| format!("{}: {e}", path.display()))?;
+        Ok((manifest, pack))
+    }
+}
+
+impl From<PathBuf> for PackSource {
+    fn from(path: PathBuf) -> Self {
+        Self::Local(path)
+    }
+}
 
 #[derive(Clone, Debug, Default)]
 pub struct PackFiles {
@@ -255,6 +306,12 @@ impl PackFiles {
     }
     /// Marks digests from `content_digest`.
     pub const SHA256_PREFIX: &'static str = "sha256:";
+
+    pub fn valid_digest(value: &str) -> bool {
+        value
+            .strip_prefix(Self::SHA256_PREFIX)
+            .is_some_and(|hex| hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+    }
     /// SHA-256 over every file's name and bytes. Approval of a scanned pack
     /// is bound to this value; any later change requires a new review.
     pub fn content_digest(&self) -> String {

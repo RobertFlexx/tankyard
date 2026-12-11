@@ -249,7 +249,7 @@ impl Session {
         config: WorldConfig,
         bots: usize,
         name: &str,
-        paths: &[std::path::PathBuf],
+        paths: &[tankyard_mods::PackSource],
     ) -> Result<Self, String> {
         let loaded = crate::mod_library::load(paths)?;
         let mut local = LocalSession::with_mods(config, bots, loaded)?;
@@ -295,7 +295,7 @@ impl Session {
         starting_level: u8,
         name: &str,
         difficulty: &str,
-        mods: Vec<std::path::PathBuf>,
+        mods: Vec<tankyard_mods::PackSource>,
         automatic_network: bool,
     ) -> Result<Self, String> {
         let invite = tankyard_server::party::Invite::create(std::net::SocketAddr::new(
@@ -410,7 +410,7 @@ impl Session {
         bots: usize,
         name: &str,
         password: &str,
-        mods: Vec<std::path::PathBuf>,
+        mods: Vec<tankyard_mods::PackSource>,
         difficulty: &str,
     ) -> Result<Self, String> {
         let sandbox = config.mode == tankyard_core::Mode::Sandbox;
@@ -986,7 +986,11 @@ impl Session {
                     .1
                     .clone_from(&local.world.match_state.bodies);
                 local.world.set_input(self.player, input);
+                let reported = local.mods.errors.len();
                 local.step();
+                if local.mods.errors.len() > reported {
+                    self.notice = Some(local.mods.errors[reported..].join(" "));
+                }
                 self.achievement_tracker
                     .observe_world(&local.world, self.player);
                 self.events.extend(

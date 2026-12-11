@@ -13,7 +13,13 @@ mod sandbox;
 
 use mlua::{Function, Lua, LuaSerdeExt, Table, Value, Variadic};
 use sandbox::Sandbox;
-use std::{path::PathBuf, sync::Arc};
+use std::{
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicU32, Ordering},
+    },
+};
 use tankyard_content::{ClassDef, Content, MapDef};
 use tankyard_core::{
     EntityId, Tank, World, base_guard_team,
@@ -50,6 +56,10 @@ pub fn load(paths: &[PathBuf]) -> Result<LoadedMods, String> {
     tankyard_mods::load_with(paths, Some(&mut define))
 }
 
+pub fn load_sources(sources: &[tankyard_mods::PackSource]) -> Result<LoadedMods, String> {
+    tankyard_mods::load_sources(sources, Some(&mut define))
+}
+
 /// Install a fresh script state for every script pack. Call once per round.
 pub fn install(runtime: &mut ModRuntime, loaded: &LoadedMods, seed: u64) -> Result<(), String> {
     for behavior in loaded.behaviors.iter().filter(|b| !b.scripts.is_empty()) {
@@ -70,6 +80,7 @@ struct Script {
     host: Table,
     /// `host.tank`, which builds one tank's query table.
     tank: Function,
+    interest: Arc<AtomicU32>,
 }
 
 impl Script {
@@ -92,6 +103,24 @@ impl Script {
         let lua = &sandbox.lua;
         install_catalog(lua, catalog).map_err(context)?;
         let native = lua.create_table().map_err(context)?;
+        let interest = Arc::new(AtomicU32::new(0));
+        let event_interest = interest.clone();
+        native
+            .raw_set(
+                "listen",
+                lua.create_function(move |_, (name, needed): (String, bool)| {
+                    let trigger = Trigger::from_name(&name).ok_or_else(|| rt("unknown event"))?;
+                    let bit = 1 << trigger_index(trigger);
+                    if needed {
+                        event_interest.fetch_or(bit, Ordering::Relaxed);
+                    } else {
+                        event_interest.fetch_and(!bit, Ordering::Relaxed);
+                    }
+                    Ok(())
+                })
+                .map_err(context)?,
+            )
+            .map_err(context)?;
         let triggers = lua.create_table().map_err(context)?;
         for trigger in Trigger::ALL {
             triggers.raw_set(trigger.name(), true).map_err(context)?;
@@ -127,6 +156,7 @@ impl Script {
             native,
             host,
             tank,
+            interest,
         })
     }
 }
@@ -194,6 +224,15 @@ fn define(
         result.rules = Some(rules);
     }
     result.mode_name = table.get("mode_name").map_err(|e| fail("mode_name", e))?;
+    let scripted_round: Value = table
+        .get("scripted_round")
+        .map_err(|e| fail("custom_round", e))?;
+    if !scripted_round.is_nil() {
+        result.scripted_round = Some(
+            lua.from_value(scripted_round)
+                .map_err(|e| fail("custom_round", e))?,
+        );
+    }
     let section = |name: &str| -> Result<Value, String> {
         let value: Table = table.get(name).map_err(|e| fail(name, e))?;
         // An empty table reads as a map, whichever shape the field expects.
@@ -244,7 +283,6 @@ pub struct LuaPlugin {
     version: String,
     script: Script,
     dispatch: Function,
-    handled: [bool; Trigger::ALL.len()],
     tick: u64,
     tick_used: u64,
 }
@@ -259,24 +297,11 @@ impl LuaPlugin {
         let script = Script::new(info, scripts, seed, catalog, false)?;
         let fail = |e: mlua::Error| format!("{}: {}", info.id, clean_error(&e));
         let dispatch: Function = script.host.get("dispatch").map_err(fail)?;
-        let events: Table = script
-            .host
-            .get::<Function>("events")
-            .and_then(|f| f.call(()))
-            .map_err(fail)?;
-        let mut handled = [false; Trigger::ALL.len()];
-        for name in events.sequence_values::<String>() {
-            let name = name.map_err(fail)?;
-            if let Some(trigger) = Trigger::from_name(&name) {
-                handled[trigger_index(trigger)] = true;
-            }
-        }
         Ok(Self {
             id: info.id.clone(),
             version: info.version.clone(),
             script,
             dispatch,
-            handled,
             tick: u64::MAX,
             tick_used: 0,
         })
@@ -298,7 +323,7 @@ impl ServerPlugin for LuaPlugin {
         &self.version
     }
     fn handles(&self, trigger: Trigger) -> bool {
-        self.handled[trigger_index(trigger)]
+        self.script.interest.load(Ordering::Relaxed) & (1 << trigger_index(trigger)) != 0
     }
     fn drain_log(&mut self) -> Vec<String> {
         self.script.sandbox.drain_log()
@@ -362,6 +387,13 @@ impl ServerPlugin for LuaPlugin {
             {
                 event_table.raw_set("name", pick.widget.as_str())?;
                 event_table.raw_set("value", i64::from(pick.option) + 1)?;
+            }
+            if matches!(event.trigger, Trigger::BossSpawn | Trigger::BossDefeated)
+                && let Some(kind) = tankyard_core::BossKind::EVERY
+                    .into_iter()
+                    .find(|kind| *kind as u32 == event.value as u32)
+            {
+                event_table.raw_set("name", kind.name())?;
             }
             let outcome = dispatch.call::<()>((event.trigger.name(), event_table));
             native.raw_set("read", Value::Nil)?;
@@ -463,7 +495,6 @@ fn find_tank(world: &World, id: EntityId) -> Option<&Tank> {
 }
 
 fn emit(lua: &Lua, world: &World, op: &str, args: &[Value]) -> mlua::Result<(EntityId, Effect)> {
-    let _ = lua;
     let arg = |index: usize| args.get(index);
     let f = |index: usize, what: &str| number(arg(index), what).map(|v| v as f32);
     Ok(match op {
@@ -480,6 +511,19 @@ fn emit(lua: &Lua, world: &World, op: &str, args: &[Value]) -> mlua::Result<(Ent
             },
         ),
         "kill" => (entity(arg(0))?, Effect::Kill),
+        "respawn" => (entity(arg(0))?, Effect::Respawn),
+        "despawn" => (
+            0,
+            Effect::Despawn {
+                entity: entity(arg(0))?,
+            },
+        ),
+        "set_match_rules" => (
+            0,
+            Effect::SetMatchRules {
+                rules: lua.from_value(arg(0).cloned().unwrap_or(Value::Nil))?,
+            },
+        ),
         "award" => (
             entity(arg(0))?,
             Effect::Award {
@@ -962,7 +1006,11 @@ fn hud(args: &[Value]) -> mlua::Result<Effect> {
         ));
     }
     if args.len() <= 2 {
-        return Ok(Effect::Hud { id, widget: None });
+        return Ok(Effect::Hud {
+            id,
+            widget: None,
+            duration: None,
+        });
     }
     let words = |index: usize, max: usize| match arg(index) {
         Some(Value::String(s)) => tankyard_mods::clip_text(s.to_string_lossy().trim(), max),
@@ -1132,6 +1180,7 @@ fn hud(args: &[Value]) -> mlua::Result<Effect> {
     };
     Ok(Effect::Hud {
         id,
+        duration: optional_number(arg(38), "duration")?.map(|value| value as f32),
         widget: Some(tankyard_mods::HudWidget {
             text: clipped,
             x: field(3, "x", 0.5, 0., 1.)?,
@@ -1297,6 +1346,7 @@ fn read(
     Ok(match op {
         "tick" => Value::Number(world.tick as f64),
         "time" => Value::Number(f64::from(world.match_state.elapsed)),
+        "rules" => lua.to_value(&world.config.rules)?,
         "map_counter" => {
             let counter = whole(Some(a), "counter", 1, tankyard_content::MAP_COUNTERS.into())?;
             Value::Integer(world.match_state.counters[counter as usize - 1].into())
@@ -1344,6 +1394,15 @@ fn read(
             t.raw_set("width", world.config.width)?;
             t.raw_set("height", world.config.height)?;
             t.raw_set("mode", world.config.mode.name())?;
+            t.raw_set(
+                "name",
+                world
+                    .config
+                    .mode_name
+                    .as_deref()
+                    .unwrap_or(world.config.mode.name()),
+            )?;
+            t.raw_set("scripted", world.config.scripted_round)?;
             t.raw_set("mode_key", format!("{:?}", world.config.mode))?;
             t.raw_set("teams", world.config.mode.teams())?;
             t.raw_set("map", world.config.map.as_str())?;

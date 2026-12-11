@@ -210,8 +210,9 @@ enum Item {
 
 impl Viewer {
     /// Read the pack at `path`. `focus` picks the first file and line shown.
-    pub fn open(title: &str, path: &str, focus: Option<(&str, usize)>) -> Result<Self, String> {
-        let (_, pack) = tankyard_mods::read_pack(Path::new(path))?;
+    pub fn open(title: &str, path: &Path, focus: Option<(&str, usize)>) -> Result<Self, String> {
+        // A broken manifest can still have useful source findings.
+        let pack = tankyard_mods::PackFiles::read(path)?;
         // An unreadable tankyard.toml is reported on the Mods page; keep
         // everything private rather than guess what the creator wanted.
         let access = match Project::read(&pack) {
@@ -1779,7 +1780,7 @@ mod tests {
     }
 
     fn open(path: &std::path::Path, focus: Option<(&str, usize)>) -> Viewer {
-        Viewer::open("Viewer test", path.to_str().unwrap(), focus).unwrap()
+        Viewer::open("Viewer test", path, focus).unwrap()
     }
 
     fn select(viewer: &mut Viewer, name: &str) {
@@ -2067,7 +2068,7 @@ mod tests {
     #[test]
     fn packs_that_cannot_be_read_report_why() {
         let missing = std::env::temp_dir().join("tankyard-viewer-does-not-exist.zip");
-        assert!(Viewer::open("x", missing.to_str().unwrap(), None).is_err());
+        assert!(Viewer::open("x", &missing, None).is_err());
     }
 
     #[test]

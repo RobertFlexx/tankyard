@@ -1,0 +1,8 @@
+{
+  "api_version": 2,
+  "id": "overdrive_rally",
+  "name": "Overdrive Rally",
+  "version": "1.0.0",
+  "description": "Race to five points in a scripted team round. Midway through, speed rises and a Sentinel is worth two points.",
+  "scripts": ["main.lua"]
+}

@@ -90,6 +90,9 @@ pub struct ModRuntime {
     modules: Vec<Module>,
     seen: HashMap<EntityId, (u32, bool)>,
     round: Option<u32>,
+    round_ended: bool,
+    /// HUD lifetimes continue while the completed world waits for restart.
+    ui_tick: u64,
     pub errors: Vec<String>,
     /// Recent script output, oldest first.
     pub log: std::collections::VecDeque<String>,
@@ -146,8 +149,11 @@ impl ModRuntime {
         }
         if self.round != Some(world.match_state.round) {
             self.round = Some(world.match_state.round);
+            self.round_ended = false;
+            self.ui_tick = 0;
             self.seen.clear();
             world.hud.clear();
+            world.hud_expiry.clear();
             for m in &mut self.modules {
                 m.last_run.clear();
                 m.counters.clear();
@@ -157,6 +163,7 @@ impl ModRuntime {
                 HookEvent::new(Trigger::RoundStart, 0, V2::ZERO, world.tick),
             );
         }
+        self.ui_tick = self.ui_tick.saturating_add(1);
         let spawned: Vec<_> = world
             .tanks
             .iter()
@@ -171,14 +178,22 @@ impl ModRuntime {
             .collect();
         self.seen
             .retain(|id, _| world.tanks.iter().any(|t| t.id == *id));
-        if !world.hud.is_empty() {
-            let seen = &self.seen;
-            world
-                .hud
-                .retain(|(_, viewer, _), _| *viewer == 0 || seen.contains_key(viewer));
-        }
         for t in &world.tanks {
             self.seen.insert(t.id, (t.deaths, t.alive));
+        }
+        if !world.hud.is_empty() {
+            world.hud.retain(|key, _| {
+                (key.1 == 0 || self.seen.contains_key(&key.1))
+                    && world
+                        .hud_expiry
+                        .get(key)
+                        .is_none_or(|&due| due > self.ui_tick)
+            });
+        }
+        if !world.hud_expiry.is_empty() {
+            world
+                .hud_expiry
+                .retain(|key, _| world.hud.contains_key(key));
         }
         for (actor, position) in spawned {
             self.dispatch(
@@ -192,6 +207,14 @@ impl ModRuntime {
                 HookEvent::new(Trigger::Tick, 0, V2::ZERO, world.tick),
             );
         }
+        world.mod_boss_defeated = self
+            .modules
+            .iter()
+            .any(|module| !module.disabled && module.wants(Trigger::BossDefeated));
+        world.mod_shape_destroyed = self
+            .modules
+            .iter()
+            .any(|module| !module.disabled && module.wants(Trigger::ShapeDestroyed));
     }
     pub fn after_step(&mut self, world: &mut World) {
         if self.modules.is_empty() {
@@ -239,7 +262,7 @@ impl ModRuntime {
                     EventKind::LevelUp => (Trigger::LevelUp, 0),
                     EventKind::Evolve => (Trigger::Evolve, 0),
                     EventKind::Capture => (Trigger::Capture, 0),
-                    EventKind::Victory => (Trigger::RoundEnd, 0),
+                    EventKind::BossSpawn => (Trigger::BossSpawn, 0),
                     EventKind::Destroy
                         if wants(Trigger::Death)
                             && world.tanks.iter().any(|t| t.id == e.subject) =>
@@ -272,6 +295,7 @@ impl ModRuntime {
                 })
             })
             .collect();
+        events.extend(world.mod_defeat_events.iter().copied());
         if wants(Trigger::MapEvent) {
             // `value` is the event's place in `world.map_events`.
             events.extend(
@@ -319,6 +343,23 @@ impl ModRuntime {
         for e in events {
             self.dispatch(world, e);
         }
+        // A hook can finish the round while handling an earlier event,
+        // after the event list was built. Deliver round_end exactly once.
+        if world.match_state.finished && !self.round_ended {
+            self.round_ended = true;
+            self.dispatch(
+                world,
+                HookEvent {
+                    value: f32::from(world.match_state.winner.unwrap_or(0)),
+                    ..HookEvent::new(
+                        Trigger::RoundEnd,
+                        0,
+                        world.config.bounds().center(),
+                        world.tick,
+                    )
+                },
+            );
+        }
         for module in &mut self.modules {
             if let Some(plugin) = module.plugin.as_mut() {
                 for line in plugin.drain_log().into_iter().take(64) {
@@ -363,6 +404,9 @@ impl ModRuntime {
                 module.disabled = true;
                 module.commands.queued.clear();
                 world.hud.retain(|(pack, _, _), _| *pack != module.id);
+                world
+                    .hud_expiry
+                    .retain(|(pack, _, _), _| *pack != module.id);
                 if self.errors.len() < tankyard_mods::MAX_MODS {
                     self.errors.push(format!("{} disabled: {error}", module.id));
                 }
@@ -375,7 +419,11 @@ impl ModRuntime {
                         let value = module.counters.entry((actor, name)).or_default();
                         *value = (*value + add).clamp(-1e9, 1e9);
                     }
-                    Effect::Hud { id, widget } => {
+                    Effect::Hud {
+                        id,
+                        widget,
+                        duration,
+                    } => {
                         let key = (module.id.clone(), actor, id);
                         match widget {
                             // Bots have no screen to show a widget on.
@@ -386,12 +434,28 @@ impl ModRuntime {
                                     && (actor == 0
                                         || world.tanks.iter().any(|t| t.id == actor && !t.bot)) =>
                             {
-                                widget.menu = crate::map_features::menu_number(&key.0, &key.2);
+                                widget.menu = world.hud.get(&key).map_or_else(
+                                    || {
+                                        let id = world.next_mod_menu;
+                                        world.next_mod_menu = id.wrapping_add(1) | 1 << 31;
+                                        id
+                                    },
+                                    |previous| previous.menu,
+                                );
+                                if let Some(seconds) = duration {
+                                    world.hud_expiry.insert(
+                                        key.clone(),
+                                        self.ui_tick + (seconds * TICK_RATE as f32).ceil() as u64,
+                                    );
+                                } else {
+                                    world.hud_expiry.remove(&key);
+                                }
                                 world.hud.insert(key, widget);
                             }
                             Some(_) => {}
                             None => {
                                 world.hud.remove(&key);
+                                world.hud_expiry.remove(&key);
                             }
                         }
                     }
@@ -422,7 +486,7 @@ fn validate_commands(module: &Module, world: &World) -> Result<(), String> {
         return Err("per-tick command budget exceeded".into());
     }
     let mut counters = std::collections::HashSet::new();
-    let mut widgets = std::collections::BTreeSet::new();
+    let mut widgets = BTreeMap::new();
     for (actor, effect) in &module.commands.queued {
         effect.validate(&world.content)?;
         if let Effect::SpawnBoss { boss } = effect
@@ -435,35 +499,44 @@ fn validate_commands(module: &Module, world: &World) -> Result<(), String> {
         {
             return Err("team score outside this mode's teams".into());
         }
+        if matches!(effect, Effect::Respawn) && !world.config.scripted_round {
+            return Err("tankyard.respawn requires a scripted round".into());
+        }
         if let Effect::Counter { name, .. } = effect
             && !module.counters.contains_key(&(*actor, name.clone()))
         {
             counters.insert((*actor, name));
         }
-        if let Effect::Hud {
-            id,
-            widget: Some(_),
-        } = effect
+        if let Effect::Hud { id, widget, .. } = effect
+            && (*actor == 0 || world.tanks.iter().any(|t| t.id == *actor && !t.bot))
         {
-            let key = (module.id.clone(), *actor, id.clone());
-            if !world.hud.contains_key(&key) {
-                widgets.insert(key);
-            }
+            widgets.insert((*actor, id), widget.is_some());
         }
     }
     if counters.len() + module.counters.len() > 4096 {
         return Err("counter budget exceeded".into());
     }
-    if !widgets.is_empty() {
-        let mut per_viewer: HashMap<EntityId, usize> = HashMap::new();
-        for (pack, viewer, _) in world.hud.keys().chain(widgets.iter()) {
-            if *pack == module.id {
-                *per_viewer.entry(*viewer).or_default() += 1;
+    let mut deltas = HashMap::<EntityId, isize>::new();
+    for ((viewer, id), present) in widgets {
+        let existed = world
+            .hud
+            .contains_key(&(module.id.clone(), viewer, id.clone()));
+        if present != existed {
+            *deltas.entry(viewer).or_default() += if present { 1 } else { -1 };
+        }
+    }
+    if deltas.values().any(|&delta| delta > 0) {
+        let total_delta: isize = deltas.values().sum();
+        for (pack, viewer, _) in world.hud.keys() {
+            if pack == &module.id
+                && let Some(delta) = deltas.get_mut(viewer)
+            {
+                *delta += 1;
             }
         }
-        if per_viewer
+        if deltas
             .values()
-            .any(|&count| count > tankyard_mods::MAX_HUD_WIDGETS)
+            .any(|&count| count > tankyard_mods::MAX_HUD_WIDGETS as isize)
         {
             return Err(format!(
                 "HUD widget budget exceeded ({} per player)",
@@ -473,7 +546,7 @@ fn validate_commands(module: &Module, world: &World) -> Result<(), String> {
         // Up to 128 players can each receive 64 widgets, including the
         // map's 32 slots. Keep a bounded store without penalizing script
         // widgets just because the map uses personal menus.
-        if world.hud.len() + widgets.len() > 8192 {
+        if world.hud.len().saturating_add_signed(total_delta) > 8192 {
             return Err("HUD widget budget exceeded".into());
         }
     }
@@ -801,6 +874,35 @@ fn apply(world: &mut World, actor: EntityId, effect: Effect) {
                 crate::team_bases::base_guard_team(p.owner).is_some()
                     || (actor != 0 && p.owner != actor)
             });
+        }
+        Effect::SetMatchRules { rules } => {
+            // The complete command batch was validated before applying it.
+            let _ = world.set_rules(rules);
+        }
+        Effect::Respawn => world.respawn_down_tank(actor),
+        Effect::Despawn { entity } => {
+            if world.targets.iter().any(|target| target.id == entity) {
+                world.targets.retain(|target| target.id != entity);
+                world.contributions.remove(&entity);
+            } else if let Some(boss) = world
+                .bosses
+                .iter()
+                .find(|boss| boss.id == entity && !boss.mothership)
+            {
+                let pair = boss.worm.as_ref().map_or(0, |worm| worm.pair);
+                world
+                    .bosses
+                    .retain(|boss| boss.id != entity && boss.id != pair);
+                world
+                    .projectiles
+                    .retain(|shot| shot.owner != entity && (pair == 0 || shot.owner != pair));
+                world.contributions.remove(&entity);
+                world.contributions.remove(&pair);
+            } else {
+                world.projectiles.retain(|shot| {
+                    shot.id != entity || crate::base_guard_team(shot.owner).is_some()
+                });
+            }
         }
         // Per-pack state, kept by the dispatcher.
         Effect::Counter { .. } | Effect::Hud { .. } => {}

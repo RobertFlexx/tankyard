@@ -479,7 +479,7 @@ fn modded_catalog_rules_and_custom_maps_reach_an_unmodified_client() {
     )
     .unwrap();
     let mut config = settings();
-    config.mods.push(root.clone());
+    config.mods.push(root.clone().into());
     config.world.map = "custom_map".into();
     let mut server = UdpServer::bind(config).unwrap();
     let mut client = NetworkClient::connect(&server.address.to_string(), "Pilot", "").unwrap();

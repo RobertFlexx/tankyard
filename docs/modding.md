@@ -161,15 +161,17 @@ Players who join a modded server receive only validated data (tanks, maps, rules
 
 ## Safety review
 
-Every pack is reviewed before it can be enabled. The review reads every file and never runs anything. It tokenizes Lua properly, so comments, strings, table keys such as `{ os = 1 }`, fields such as `player.os` and local variables that share a library's name are not reported.
+The Mods page scans the pack without running it. The scanner distinguishes Lua calls from comments, strings, table fields and local names. It parses command-shaped strings separately. A shell pipeline needs an unquoted pipe between command stages and a shell that reads from standard input. Labels such as `HP | shield`, quoted pipes, `||`, and names such as `shuffle` don't count. Adjacent constant strings are checked together.
 
-- **Danger:** attempts to reach the computer. This covers `os.execute`, `io.popen`, `io.open`, `os.remove`, `os.getenv`, `loadfile`, `dofile`, `package.loadlib`, LuaJIT's FFI (`require "ffi"`, `ffi.load`, C declarations of `system`, `CreateProcess`, `LoadLibrary`, `dlopen`, `mprotect` and similar), debug-library escapes, network modules, embedded bytecode, executables or native libraries for any platform, shell and batch scripts, and code that decodes data and runs it.
-- **Review:** unusual content. This covers shell, PowerShell, AppleScript, `launchctl`, `schtasks`, registry, `curl … | sh`, reverse-shell, keychain and SSH-key strings, long base64 or hex payloads, large byte arrays, escape-encoded binary, nested archives, unrecognized files, and `load`/`loadstring`.
-- **Note:** harmless advice, such as `os.time()` being unavailable (use `tankyard.time()`).
+- **Danger** covers calls to blocked system, file, native or network interfaces, direct invocation of a dynamically loaded chunk, and bundled executable files or bytecode.
+- **Review** covers command-shaped literals, webhook endpoints, possible encoded data, unreadable or nested content, and requests for dynamic code loading.
+- **Note** offers compatibility advice, such as replacing `os.time()` with `tankyard.time()`.
 
-A pack with only notes shows **Reviewed** and can be enabled directly. Anything else shows the findings with file and line, and needs **Enable anyway**. Packs that try to reach the computer also need *I trust this pack's author*. Approval is tied to the pack's exact contents, so a changed pack is held back until it's reviewed again. `tankyard --mod` prints findings and refuses flagged packs unless you pass `--accept-mod-risk`.
+A pack with only notes shows **Reviewed** and can be enabled directly. Other packs show findings with their files and lines. Choose **Enable anyway** after review. Danger findings also need *I trust this pack's author*. Use the mouse wheel or Page Up and Page Down to review longer reports. A load error gives the reason the pack stayed disabled, including a missing dependency or a script error.
 
-The sandbox blocks all of these attempts whatever the review says. The review tells you that a pack was written to try.
+Approval belongs to the exact contents and survives restarting the game. If a pack changes, its **Review & enable** action is available even when the prior version was enabled. The loader checks the content digest before loading the pack for a match or Workshop. `tankyard --mod` prints findings and holds unapproved packs unless you explicitly accept them with `--accept-mod-risk`.
+
+Static review can describe what it recognizes and suggest what to inspect. The Luau sandbox and the game API's validation enforce what a pack can do.
 
 ## Writing scripts: Luau or legacy LuaJIT
 
@@ -267,8 +269,8 @@ A script pack runs in two phases.
 
 - `require("lib.util")` loads `lib/util.lua` or `lib/util/init.lua` from the same pack, once per round. Nothing outside the pack can be required.
 - World queries and commands work **only inside event handlers and timers**. A function saved for later can't reach the world outside an event.
-- Commands queue up while a handler runs. When it returns, they're validated together: either they all apply or, if any is invalid, none do. In that case the pack is disabled and its error is shown on the Mods page and in the server console.
-- A Lua error disables the pack the same way, with the file and line.
+- Commands queue up while the handlers for an event run. The game applies the batch only if every command passes validation. An invalid batch disables that pack for the round and reports its error in the offline game or server log.
+- A Lua error disables the pack the same way, with a diagnostic in the game or server log.
 - `print(...)` writes to the pack's log (the server console), up to 64 lines per round.
 - Everything runs at 60 ticks per second on the server. Players see the effects through normal snapshots, so scripts never need to think about networking.
 
@@ -297,12 +299,27 @@ tankyard.every(60 * 30, function(tick) … end)   -- every 30 seconds; up to 64 
 | `round_start`, `round_end` | 0 | 0 | 0 |
 | `map_event` | the first noticed tank in the trigger's area (0 if none) | 0 | the trigger's number, from 1 |
 | `choice` (1.4) | the player who picked | 0 | the choice picked, from 1 |
+| `boss_spawn` | the new boss | 0 | the boss kind |
+| `boss_defeated` | the tank credited with the defeat, or 0 | the last part of the defeated boss | the boss kind |
+| `shape_destroyed` | the tank credited with the destruction, or 0 | the destroyed shape | the shape's base XP |
 
 A `choice` comes from one of the pack's own [HUD widgets](#hud-widgets) with `choices`; its table also has `name`, the widget's ID. Other packs never hear it.
 
 A `map_event` comes from a map trigger whose action is **Script event**. Its table also has `name` (the event name set on the trigger) and `tanks` (the IDs of the noticed tanks inside the trigger's area). See [Map logic](#map-logic).
 
 Every event table also has `type` (the event name), `x`, `y` (where it happened) and `tick`. `tankyard.every(n, f)` calls `f(tick)` every `n` ticks, from 1 to 216,000 (an hour). Kills count only tanks; boss kills are announced but don't fire `kill`. Shots are delivered after every other event in a tick, so a flood of shots can't delay a kill.
+
+Boss events include the boss's display `name`. A multipart boss raises `boss_defeated` when its last part falls. Call `tankyard.after(n, f)` from an event or timer to run `f(tick)` once after `n` ticks. Delays are whole numbers from 1 to 216,000. Repeating and pending one-shot timers share the limit of 64 per pack. All timers belong to the current round.
+
+### Scripted rounds
+
+Call `tankyard.custom_round("Overdrive Rally", 2, true)` at the top of a script to define a round. Choose zero teams for free-for-all, or two or four teams. The pack supplies objectives, boss scheduling and win conditions through events. Combat, tanks and the chosen arena use the same simulation as the built-in modes. Only one enabled pack may define the round.
+
+The last argument opts in to manual respawns. Use `tankyard.respawn(id)` to bring back a downed tank at a normal spawn, for example with an `after` timer in a `death` handler. Omit the argument to keep the usual respawn controls.
+
+`tankyard.rules()` returns a copy of the current match rules. Change the fields you need and pass the table to `tankyard.set_match_rules(rules)` inside a handler. This applies the profile to the current round, with the same limits as the initial profile. Players keep their health fraction when maximum health changes. `tankyard.despawn(id)` removes a shape, wild boss encounter or ordinary projectile without awarding points. Scripts can obtain those IDs from `shapes`, `bosses` and `projectiles`.
+
+The [Overdrive Rally example](../mods/overdrive_rally) defines a team round with a draggable scoreboard and rules button, timed respawns, a mid-round rule change and a boss worth bonus points.
 
 ### Reading the world
 
@@ -439,6 +456,10 @@ end)
 
 `tankyard.hud(widget_id, widget, id)` shows `widget` to one player (`id`) or to everyone (no `id`). Calling it again with the same ID replaces the widget, and a `nil` widget removes it.
 
+Use `tankyard.toast(widget_id, widget, id)` for a timed screen card. It accepts the same typography, colors, choices and boards as a HUD widget. Its default duration is five seconds. Set `duration` on any widget to keep it visible for 0.25 to 60 seconds. Updating a timed widget renews its duration.
+
+Players can move screen cards with their top grip. Card positions are local to each player, stay on screen during resizing, and reset when the card is removed or the round changes. Buttons and board cells remain in their normal positions within the moved card. This design draws on draggable frames in Factorio and player-specific, server-handled UI elements in Luanti. [Factorio GUI documentation](https://lua-api.factorio.com/latest/classes/LuaGuiElement.html#drag_target) · [Luanti formspec documentation](https://api.luanti.org/formspec/)
+
 | Field | Default | Meaning |
 | --- | --- | --- |
 | `text` | none | up to 120 bytes; a widget needs `text`, a `title`, `progress`, `choices` or a `board` |
@@ -506,7 +527,7 @@ A menu shown to one player closes when they pick; one shown to everyone stays un
 
 Widget IDs use lowercase letters, digits and `_`. A pack may show 16 widgets to everyone and 16 to each player, and a player receives at most 64 from all packs. Bots have no screen, so widgets for bots are dropped. Widgets end with the round, with their player, or when the pack is disabled.
 
-The server decides what each player sees and sends it at most ten times a second, only when it changes, so setting the same widget every tick costs nothing on the network. A pinned widget follows its tank or group on each player's screen by itself, so it needs no updates as the tank moves. Clients draw exactly what they receive. HUD widgets were introduced in 0.12, styles, icons and choices in 1.4, pins, choice layouts and glow in 1.5, shapes, borders, fills, lettering, title colors, bar looks and button looks in 1.6, and boards in 1.7. Players and servers must use matching protocols. Tank Yard 2.2.0 and 2.2.1 use protocol 36. Releases 2.1.0–2.1.8 use 35.
+The server decides what each player sees and sends it at most ten times a second, only when it changes, so setting the same widget every tick costs nothing on the network. A pinned widget follows its tank or group on each player's screen by itself, so it needs no updates as the tank moves. Clients draw exactly what they receive. HUD widgets were introduced in 0.12, styles, icons and choices in 1.4, pins, choice layouts and glow in 1.5, shapes, borders, fills, lettering, title colors, bar looks and button looks in 1.6, and boards in 1.7. Players and servers must use matching protocols. Tank Yard 2.2.0 through 2.3.0 use protocol 36. Releases 2.1.0–2.1.8 use 35.
 
 #### Boards
 
@@ -848,7 +869,7 @@ Actions take the same bounds as the [Lua commands](#changing-the-match):
 | `spawn_boss` | `boss` |
 | `announce` | `message` |
 | `finish_round` | `team` (optional), `reason` |
-| `hud` | `id`, and `widget` (fields as [HUD widgets](#hud-widgets), colors as `[r, g, b]`); leave out `widget` to remove it. Shown to the event's tank, or to everyone for round events |
+| `hud` | `id`, optional `duration` in seconds, and `widget` (fields as [HUD widgets](#hud-widgets), colors as `[r, g, b]`); leave out `widget` to remove it. Shown to the event's tank, or to everyone for round events |
 | `map_signal` | `channel` (1–32) |
 | `map_counter` | `counter` (1–8), `value`, `add` (`true` adds, otherwise sets) |
 | `map_group` | `group` (1–32), `shown` |
@@ -1233,6 +1254,6 @@ Native extensions run inside the server process with no sandbox: they can loop f
 | `Luau has no goto` / `Luau has no goto labels` | rewrite the jump with `continue`, `break` or a flag; only `goto continue` to a label at the end of a loop body converts automatically |
 | A pack shows **Needs review** | open **Safety review** to see each finding, its file and its line |
 
-Server consoles show each pack's errors and `print` output. Offline, the Mods page shows a disabled pack's error.
+Server logs report a pack's error when it is disabled during a round. The offline game shows a notice. The Mods page reports errors that prevent activation.
 
 Some content references for the built-in tanks are the Diep community pages for [Triple Twin](https://diepio-archive.fandom.com/wiki/Triple_Twin), [Battleship](https://diepio.fandom.com/wiki/Battleship), [Hunter](https://diepio.fandom.com/wiki/Hunter), [Skimmer](https://diepio.fandom.com/wiki/Skimmer), [Auto 3](https://diepio.fandom.com/wiki/Auto_3) and [Auto Smasher](https://diepio-archive.fandom.com/wiki/Auto_Smasher). Tank Yard draws its own geometry. The event hooks follow the general pattern of [Garry's Mod hooks](https://wiki.facepunch.com/gmod/Hook_Library_Usage), but Tank Yard doesn't load Garry's Mod addons.

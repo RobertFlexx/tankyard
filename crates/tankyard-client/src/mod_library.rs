@@ -15,7 +15,7 @@ use std::{
 };
 use tankyard_client::staff_pack::{self, Identity, Verified};
 use tankyard_mods::{
-    LoadedMods, Manifest, PackFiles, TextureData,
+    LoadedMods, Manifest, PackFiles, PackSource, TextureData,
     project::Project,
     scan::{ScanReport, Verdict, scan_pack},
 };
@@ -24,7 +24,7 @@ const MAX_LIBRARY: usize = 64;
 
 #[derive(Clone)]
 pub struct Entry {
-    pub path: String,
+    pub path: PathBuf,
     pub manifest: Option<Manifest>,
     pub report: ScanReport,
     pub digest: String,
@@ -53,7 +53,12 @@ impl Entry {
             .as_ref()
             .and_then(|p| p.details.name.as_deref())
             .or(self.manifest.as_ref().map(|m| m.name.as_str()))
-            .unwrap_or_else(|| file_name(&self.path))
+            .unwrap_or_else(|| {
+                self.path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or("Mod pack")
+            })
     }
     pub fn version(&self) -> Option<&str> {
         self.project
@@ -91,6 +96,12 @@ impl Entry {
     pub fn approved(&self, settings: &Settings) -> bool {
         !self.report.requires_confirmation() || settings.approved_mods.contains(&self.digest)
     }
+    pub fn source(&self) -> PackSource {
+        PackSource::Reviewed {
+            path: self.path.clone(),
+            digest: self.digest.clone(),
+        }
+    }
     pub fn enabled(&self, settings: &Settings) -> bool {
         self.id()
             .is_some_and(|id| settings.enabled_mods.iter().any(|e| e == id))
@@ -100,7 +111,7 @@ impl Entry {
     pub fn in_library(&self) -> bool {
         let library = library_dir();
         let library = library.canonicalize().unwrap_or(library);
-        Path::new(&self.path)
+        self.path
             .canonicalize()
             .is_ok_and(|path| path.starts_with(&library))
     }
@@ -135,7 +146,10 @@ fn stamp(path: &Path) -> Option<u64> {
     let mut pending = vec![(path.to_path_buf(), 0)];
     let mut seen = 0;
     while let Some((current, depth)) = pending.pop() {
-        let metadata = std::fs::metadata(&current).ok()?;
+        let metadata = std::fs::symlink_metadata(&current).ok()?;
+        if metadata.file_type().is_symlink() {
+            return None;
+        }
         mix(current.to_string_lossy().as_bytes());
         mix(&metadata.len().to_le_bytes());
         if let Ok(modified) = metadata.modified()
@@ -144,24 +158,32 @@ fn stamp(path: &Path) -> Option<u64> {
             mix(&since.as_nanos().to_le_bytes());
         }
         if metadata.is_dir() && depth < 8 {
-            for child in std::fs::read_dir(&current).ok()?.filter_map(Result::ok) {
+            let mut children = Vec::new();
+            for child in std::fs::read_dir(&current).ok()? {
                 seen += 1;
                 if seen > 1024 {
                     return None;
                 }
-                pending.push((child.path(), depth + 1));
+                children.push((child.ok()?.path(), depth + 1));
             }
+            children.sort_unstable();
+            pending.extend(children);
         }
     }
     Some(hash)
 }
 
 /// Each pack's path and file stamp, identifying one exact set of packs.
-type LoadKey = Vec<(PathBuf, u64)>;
+type LoadKey = Vec<(PackSource, u64)>;
 
 thread_local! {
     static INSPECTED: RefCell<HashMap<PathBuf, (u64, Rc<Entry>)>> = RefCell::default();
     static LOADED: RefCell<Option<(LoadKey, LoadedMods)>> = const { RefCell::new(None) };
+}
+
+pub fn refresh() {
+    INSPECTED.with(|cache| cache.borrow_mut().clear());
+    LOADED.with(|cache| *cache.borrow_mut() = None);
 }
 
 /// Read and review one pack without running any of it. Results are reused
@@ -191,7 +213,6 @@ pub fn inspect(path: &Path) -> Entry {
 }
 
 fn read_entry(path: &Path) -> Entry {
-    let display = path.to_string_lossy().into_owned();
     match tankyard_mods::read_pack(path) {
         Ok((manifest, pack)) => {
             // A staff pack someone changed, or signed with another key, is
@@ -217,7 +238,7 @@ fn read_entry(path: &Path) -> Entry {
                 None => None,
             };
             Entry {
-                path: display,
+                path: path.to_owned(),
                 report: scan_pack(&pack),
                 digest: pack.content_digest(),
                 legacy_digest: pack.legacy_content_digest(),
@@ -238,7 +259,7 @@ fn read_entry(path: &Path) -> Entry {
                 .map(|pack| scan_pack(&pack))
                 .unwrap_or_default();
             Entry {
-                path: display,
+                path: path.to_owned(),
                 manifest: None,
                 report,
                 digest: String::new(),
@@ -318,7 +339,7 @@ pub fn discover() -> Vec<Entry> {
 /// still matches an installed pack moves to that pack's SHA-256 digest, once;
 /// the rest are dropped.
 fn carry_over_approvals(settings: &mut Settings) {
-    let current = |digest: &String| digest.starts_with(PackFiles::SHA256_PREFIX);
+    let current = |digest: &String| PackFiles::valid_digest(digest);
     if settings.approved_mods.iter().all(current) {
         return;
     }
@@ -374,7 +395,7 @@ pub fn migrate(settings: &mut Settings) {
 #[derive(Default)]
 pub struct Ready {
     /// In the order they were enabled.
-    pub paths: Vec<PathBuf>,
+    pub sources: Vec<PackSource>,
     /// Why each held pack is waiting.
     pub held: Vec<String>,
     /// Enabled IDs with no installed pack that can load, which only
@@ -405,11 +426,16 @@ fn ready_in(settings: &Settings, discover: impl FnOnce() -> Vec<Entry>) -> Ready
                     entry.name()
                 ));
             } else {
-                ready.paths.push(path.clone());
+                ready.sources.push(entry.source());
             }
         }
         return ready;
     }
+    library_ready(settings, discover)
+}
+
+fn library_ready(settings: &Settings, discover: impl FnOnce() -> Vec<Entry>) -> Ready {
+    let mut ready = Ready::default();
     if settings.enabled_mods.is_empty() {
         return ready;
     }
@@ -420,7 +446,7 @@ fn ready_in(settings: &Settings, discover: impl FnOnce() -> Vec<Entry>) -> Ready
             // under their ID, so its file name still says which it is.
             let broken = library
                 .iter()
-                .any(|entry| entry.id().is_none() && stem(&entry.path) == id);
+                .any(|entry| entry.id().is_none() && stem(&entry.path.to_string_lossy()) == id);
             ready.held.push(if broken {
                 format!("{id} is enabled but cannot load; see Mods.")
             } else {
@@ -429,6 +455,10 @@ fn ready_in(settings: &Settings, discover: impl FnOnce() -> Vec<Entry>) -> Ready
             ready.missing.push(id.clone());
             continue;
         };
+        if let Some(error) = &entry.error {
+            ready.held.push(format!("{}: {error}", entry.name()));
+            continue;
+        }
         if entry.staff.is_some() || entry.editor_only() {
             // Staff packs unlock tools and workshop plugins add editor
             // tools; neither loads into a match.
@@ -440,10 +470,85 @@ fn ready_in(settings: &Settings, discover: impl FnOnce() -> Vec<Entry>) -> Ready
                 entry.name()
             ));
         } else {
-            ready.paths.push(PathBuf::from(&entry.path));
+            ready.sources.push(entry.source());
         }
     }
     ready
+}
+
+/// Prepare a change to the saved library. The caller commits settings only
+/// after the selected pack and the resulting mod set both load successfully.
+pub fn prepare_activation(
+    settings: &Settings,
+    entry: &Entry,
+    enable: bool,
+    confirmed: bool,
+) -> Result<(Settings, LoadedMods, Ready), String> {
+    prepare_activation_in(settings, entry, enable, confirmed, discover)
+}
+
+fn prepare_activation_in(
+    settings: &Settings,
+    entry: &Entry,
+    enable: bool,
+    confirmed: bool,
+    discover: impl FnOnce() -> Vec<Entry>,
+) -> Result<(Settings, LoadedMods, Ready), String> {
+    let mut next = settings.clone();
+    let id = entry.id().ok_or("The pack has no valid manifest.")?;
+    if enable {
+        if let Some(error) = &entry.error {
+            return Err(error.clone());
+        }
+        let source = entry.source();
+        // Check the exact bytes displayed in the review, even if a cached
+        // entry or loaded catalog would otherwise be reused.
+        source.read()?;
+        if !entry.approved(&next) {
+            if !confirmed {
+                return Err("Review this pack before enabling it.".into());
+            }
+            next.approved_mods.push(entry.digest.clone());
+        }
+        if !entry.enabled(&next) {
+            if next.enabled_mods.len() >= tankyard_mods::MAX_MODS {
+                return Err(format!(
+                    "At most {} packs can be enabled at once.",
+                    tankyard_mods::MAX_MODS
+                ));
+            }
+            next.enabled_mods.push(id.to_owned());
+        }
+        if entry
+            .manifest
+            .as_ref()
+            .is_some_and(|m| !m.editor.is_empty())
+        {
+            let plugins = tankyard_lua::editor::Plugins::load_sources(&[source]);
+            if let Some(error) = plugins.errors.first() {
+                return Err(error.clone());
+            }
+        }
+    } else {
+        next.enabled_mods.retain(|enabled| enabled != id);
+    }
+    let ready = library_ready(&next, discover);
+    if enable
+        && !entry.editor_only()
+        && entry.staff.is_none()
+        && !ready.sources.contains(&entry.source())
+    {
+        return Err(format!(
+            "{} is no longer the installed copy. Refresh Mods and try again.",
+            entry.name()
+        ));
+    }
+    let loaded = load(&ready.sources)?;
+    if enable && entry.scripted() {
+        let mut runtime = tankyard_core::modding::ModRuntime::new(&loaded);
+        tankyard_lua::install(&mut runtime, &loaded, 0)?;
+    }
+    Ok((next, loaded, ready))
 }
 
 /// Enabled, reviewed packs with workshop plugins, and why others wait.
@@ -465,8 +570,10 @@ pub fn editor_paths(settings: &Settings) -> Ready {
             continue;
         }
         let trusted = settings.session_mods.is_some() && settings.session_mods_trusted;
-        if trusted || entry.approved(settings) {
-            ready.paths.push(PathBuf::from(&entry.path));
+        if let Some(error) = &entry.error {
+            ready.held.push(format!("{}: {error}", entry.name()));
+        } else if trusted || entry.approved(settings) {
+            ready.sources.push(entry.source());
         } else {
             ready.held.push(format!(
                 "{} changed or was never reviewed; confirm it in Mods first.",
@@ -508,10 +615,10 @@ pub fn staff_title(packs: &[(String, Verified)]) -> &'static str {
 
 /// Load packs, reusing the last result while the same unchanged packs are
 /// requested again (menus, offline games and hosting all ask for them).
-pub fn load(paths: &[PathBuf]) -> Result<LoadedMods, String> {
-    let key: Option<LoadKey> = paths
+pub fn load(sources: &[PackSource]) -> Result<LoadedMods, String> {
+    let key: Option<LoadKey> = sources
         .iter()
-        .map(|path| stamp(path).map(|stamp| (path.clone(), stamp)))
+        .map(|source| stamp(source.path()).map(|stamp| (source.clone(), stamp)))
         .collect();
     if let Some(key) = &key
         && let Some(loaded) = LOADED.with(|cache| {
@@ -524,7 +631,7 @@ pub fn load(paths: &[PathBuf]) -> Result<LoadedMods, String> {
     {
         return Ok(loaded);
     }
-    let loaded = tankyard_lua::load(paths)?;
+    let loaded = tankyard_lua::load_sources(sources)?;
     if let Some(key) = key {
         LOADED.with(|cache| *cache.borrow_mut() = Some((key, loaded.clone())));
     }
@@ -553,9 +660,8 @@ pub fn import(source: &Path) -> Result<Entry, String> {
     {
         return Err("Choose a .zip archive, a pack folder or its mod.json.".into());
     }
-    let pack = PackFiles::read(source)?;
-    let bytes = std::fs::read(source).map_err(|e| e.to_string())?;
-    store(&pack, &bytes)
+    let bytes = tankyard_mods::read_bounded_limit(source, tankyard_mods::pack::MAX_ARCHIVE_BYTES)?;
+    import_bytes(&bytes)
 }
 
 /// Import an archive delivered as bytes, such as a file dropped on the window.
@@ -564,66 +670,104 @@ pub fn import_bytes(bytes: &[u8]) -> Result<Entry, String> {
     store(&pack, bytes)
 }
 
-/// Remove an earlier import with the same ID so only one copy remains.
-fn clear_existing(directory: &Path, id: &str) -> Result<(), String> {
+/// Stage a complete replacement beside the live entries. If installing it
+/// fails, put the previous archive or folder back before returning the error.
+fn install_pack(
+    directory: &Path,
+    id: &str,
+    archive: bool,
+    write: impl FnOnce(&Path) -> std::io::Result<()>,
+) -> Result<Entry, String> {
+    use std::fs;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    fs::create_dir_all(directory).map_err(|e| e.to_string())?;
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let stage = directory.join(format!(
+        ".import-{}-{stamp}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    fs::create_dir(&stage).map_err(|e| e.to_string())?;
+    let payload = stage.join("new");
+    let mut old = Vec::new();
     let folder = directory.join(id);
-    if folder.is_dir() {
-        std::fs::remove_dir_all(&folder).map_err(|e| e.to_string())?;
+    let zip = directory.join(format!("{id}.zip"));
+    let destination = if archive { &zip } else { &folder };
+    let result = (|| {
+        write(&payload)?;
+        for (path, name) in [(&folder, "old-folder"), (&zip, "old-archive")] {
+            match fs::symlink_metadata(path) {
+                Ok(_) => {
+                    let saved = stage.join(name);
+                    fs::rename(path, &saved)?;
+                    old.push((path, saved));
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        }
+        fs::rename(&payload, destination)
+    })();
+    if let Err(error) = result {
+        let mut restore_errors = Vec::new();
+        for (path, saved) in old.into_iter().rev() {
+            if let Err(restore) = fs::rename(&saved, path) {
+                restore_errors.push(restore.to_string());
+            }
+        }
+        if !restore_errors.is_empty() {
+            return Err(format!(
+                "{error}. Could not restore the previous pack from {}: {}",
+                stage.display(),
+                restore_errors.join(", "),
+            ));
+        }
+        let _ = fs::remove_dir_all(stage);
+        return Err(error.to_string());
     }
-    let archive = directory.join(format!("{id}.zip"));
-    if archive.is_file() {
-        std::fs::remove_file(&archive).map_err(|e| e.to_string())?;
-    }
-    Ok(())
+    let _ = fs::remove_dir_all(stage);
+    INSPECTED.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        cache.remove(&folder);
+        cache.remove(&zip);
+    });
+    // Don't let a new import use a stale compiled copy from the old one.
+    LOADED.with(|loaded| *loaded.borrow_mut() = None);
+    Ok(inspect(destination))
 }
 
 fn store(pack: &PackFiles, bytes: &[u8]) -> Result<Entry, String> {
     let manifest = tankyard_mods::parse_manifest(pack)?;
-    let directory = library_dir();
-    std::fs::create_dir_all(&directory).map_err(|e| e.to_string())?;
-    let destination = directory.join(format!("{}.zip", manifest.id));
-    let temporary = directory.join(format!(".{}.zip.partial", manifest.id));
-    std::fs::write(&temporary, bytes).map_err(|e| e.to_string())?;
-    if let Err(error) = clear_existing(&directory, &manifest.id) {
-        let _ = std::fs::remove_file(&temporary);
-        return Err(error);
-    }
-    std::fs::rename(&temporary, &destination).map_err(|e| {
-        let _ = std::fs::remove_file(&temporary);
-        e.to_string()
-    })?;
-    Ok(inspect(&destination))
+    install_pack(&library_dir(), &manifest.id, true, |path| {
+        std::fs::write(path, bytes)
+    })
 }
 
 fn store_folder(pack: &PackFiles) -> Result<Entry, String> {
     let manifest = tankyard_mods::parse_manifest(pack)?;
     let directory = library_dir();
     let destination = directory.join(&manifest.id);
-    if pack.origin.canonicalize().ok() == destination.canonicalize().ok() {
-        // Already in the library.
+    if destination
+        .canonicalize()
+        .is_ok_and(|path| path == pack.origin)
+    {
         return Ok(inspect(&destination));
     }
-    let temporary = directory.join(format!(".{}.partial", manifest.id));
-    let _ = std::fs::remove_dir_all(&temporary);
-    let written = (|| {
+    install_pack(&directory, &manifest.id, false, |temporary| {
+        std::fs::create_dir(temporary)?;
         for (name, data) in pack.files() {
-            // Names were validated as relative paths inside the pack.
             let path = temporary.join(name);
             if let Some(parent) = path.parent() {
                 std::fs::create_dir_all(parent)?;
             }
             std::fs::write(path, data)?;
         }
-        Ok::<_, std::io::Error>(())
-    })();
-    if let Err(error) = written.map_err(|e| e.to_string()).and_then(|()| {
-        clear_existing(&directory, &manifest.id)?;
-        std::fs::rename(&temporary, &destination).map_err(|e| e.to_string())
-    }) {
-        let _ = std::fs::remove_dir_all(&temporary);
-        return Err(error);
-    }
-    Ok(inspect(&destination))
+        Ok(())
+    })
 }
 
 /// Delete an imported pack from the library. Bundled packs cannot be removed.
@@ -634,7 +778,7 @@ pub fn remove(entry: &Entry) -> Result<(), String> {
             entry.name()
         ));
     }
-    let path = Path::new(&entry.path);
+    let path = entry.path.as_path();
     let result = if path.is_dir() {
         std::fs::remove_dir_all(path)
     } else {
@@ -647,6 +791,79 @@ pub fn remove(entry: &Entry) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_held_pack_can_be_approved_in_place_and_the_loaded_bytes_stay_reviewed() {
+        let root = std::env::temp_dir().join(format!("tankyard-approval-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join("mod.json"),
+            r#"{"api_version":2,"id":"review_test","name":"Review test","version":"1","scripts":["main.lua"]}"#,
+        ).unwrap();
+        let script = root.join("main.lua");
+        std::fs::write(
+            &script,
+            "local example = 'echo test | sh'\ntankyard.mode_name('Approved')",
+        )
+        .unwrap();
+        let entry = read_entry(&root);
+        let settings = Settings {
+            enabled_mods: vec!["review_test".into()],
+            ..Settings::default()
+        };
+        let installed = || vec![entry.clone()];
+        assert!(ready_in(&settings, installed).sources.is_empty());
+        assert!(prepare_activation_in(&settings, &entry, true, false, installed).is_err());
+        let (mut approved, loaded, ready) =
+            prepare_activation_in(&settings, &entry, true, true, installed).unwrap();
+        assert!(settings.approved_mods.is_empty());
+        assert_eq!(approved.enabled_mods, settings.enabled_mods);
+        assert_eq!(loaded.bundle.mode_name.as_deref(), Some("Approved"));
+        approved.validate();
+        let mut restored: Settings =
+            serde_json::from_slice(&serde_json::to_vec(&approved).unwrap()).unwrap();
+        restored.validate();
+        assert!(entry.approved(&restored));
+        assert_eq!(ready_in(&restored, installed).sources, ready.sources);
+
+        std::fs::write(
+            &script,
+            "local example = 'echo test | sh'\ntankyard.mode_name('Replaced')",
+        )
+        .unwrap();
+        assert!(!read_entry(&root).approved(&restored));
+        assert!(
+            tankyard_lua::load_sources(&ready.sources)
+                .unwrap_err()
+                .contains("changed since review")
+        );
+        assert!(prepare_activation_in(&restored, &entry, true, true, installed).is_err());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_pack_that_fails_to_load_is_not_enabled_or_approved() {
+        let root =
+            std::env::temp_dir().join(format!("tankyard-failed-activation-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("mod.json"),
+            r#"{"api_version":2,"id":"broken_script","name":"Broken","version":"1","scripts":["main.lua"]}"#,
+        ).unwrap();
+        std::fs::write(
+            root.join("main.lua"),
+            "local example = 'echo test | sh'\nerror('custom error')",
+        )
+        .unwrap();
+        let entry = read_entry(&root);
+        let settings = Settings::default();
+        let error = prepare_activation_in(&settings, &entry, true, true, || vec![entry.clone()])
+            .err()
+            .unwrap();
+        assert!(error.contains("custom error"), "{error}");
+        assert!(settings.enabled_mods.is_empty());
+        assert!(settings.approved_mods.is_empty());
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn stamps_change_when_a_pack_file_changes() {
@@ -694,7 +911,8 @@ mod tests {
                 pack("/library/broken.zip", None),
             ]
         });
-        assert_eq!(ready.paths, [PathBuf::from("/library/vampire")]);
+        assert_eq!(ready.sources.len(), 1);
+        assert_eq!(ready.sources[0].path(), Path::new("/library/vampire"));
         assert_eq!(ready.missing, ["gone", "broken"]);
         assert_eq!(
             ready.held,

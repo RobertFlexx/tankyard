@@ -282,11 +282,8 @@ impl World {
             return false;
         }
         let Some((key, board)) = self
-            .hud
-            .iter()
-            .find(|((_, shown_to, _), widget)| {
-                (*shown_to == 0 || *shown_to == viewer) && widget.menu == menu
-            })
+            .visible_widgets(viewer)
+            .find(|(_, widget)| widget.menu == menu)
             .filter(|(_, widget)| match &widget.board {
                 Some(board) => board
                     .cells
@@ -314,6 +311,7 @@ impl World {
             // A menu shown to one player closes once they pick.
             if key.1 == viewer && !board {
                 self.hud.remove(&key);
+                self.hud_expiry.remove(&key);
             }
             return true;
         }

@@ -4,7 +4,7 @@ local native, triggers, defining = ...
 local type, error, pairs, ipairs, tostring, floor = type, error, pairs, ipairs, tostring, math.floor
 
 local tankyard = { api = 2, state = {} }
-local handlers, timers = {}, {}
+local handlers, timers, delayed = {}, {}, {}
 local definitions = {
   classes = {}, maps = {}, textures = {}, rules = nil, mode_name = nil,
   menu = {}, theme = {}, text = {},
@@ -33,6 +33,7 @@ function tankyard.on(event, handler)
   if not list then
     list = {}
     handlers[event] = list
+    native.listen(event, true)
   end
   if #list >= 32 then error("tankyard.on: at most 32 handlers per event", 2) end
   list[#list + 1] = handler
@@ -42,9 +43,10 @@ function tankyard.every(ticks, handler)
   check("number", ticks, "every", "interval")
   check("function", handler, "every", "handler")
   ticks = floor(ticks)
-  if ticks < 1 or ticks > 216000 then error("tankyard.every: interval must be 1..216000 ticks", 2) end
-  if #timers >= 64 then error("tankyard.every: at most 64 timers", 2) end
+  if not (ticks >= 1 and ticks <= 216000) then error("tankyard.every: interval must be 1..216000 ticks", 2) end
+  if #timers + #delayed >= 64 then error("tankyard.every: at most 64 timers", 2) end
   timers[#timers + 1] = { ticks = ticks, handler = handler }
+  native.listen("tick", true)
 end
 
 -- World queries -------------------------------------------------------------
@@ -60,6 +62,20 @@ end
 function tankyard.tick() return read("tick") end
 function tankyard.time() return read("time") end
 function tankyard.arena() return read("arena") end
+function tankyard.rules() return read("rules") end
+function tankyard.after(ticks, handler)
+  check("number", ticks, "after", "delay")
+  check("function", handler, "after", "handler")
+  if not (ticks >= 1 and ticks <= 216000 and ticks == floor(ticks)) then
+    error("tankyard.after: delay must be a whole number from 1 to 216000 ticks", 2)
+  end
+  if #timers + #delayed >= 64 then error("tankyard.after: at most 64 timers", 2) end
+  local due = read("tick") + ticks
+  local at = #delayed + 1
+  while at > 1 and delayed[at - 1].due > due do at -= 1 end
+  table.insert(delayed, at, { due = due, handler = handler })
+  native.listen("tick", true)
+end
 function tankyard.tanks() return read("tanks") end
 function tankyard.players() return read("players") end
 function tankyard.tank(id) return read("tank", check("number", id, "tank", "id")) end
@@ -128,6 +144,11 @@ local function number(call, value, what) return check("number", value, call, wha
 function tankyard.heal(tank, amount) emit("heal", id("heal", tank), number("heal", amount, "amount")) end
 function tankyard.damage(tank, amount) emit("damage", id("damage", tank), number("damage", amount, "amount")) end
 function tankyard.kill(tank) emit("kill", id("kill", tank)) end
+function tankyard.respawn(tank) emit("respawn", id("respawn", tank)) end
+function tankyard.despawn(entity) emit("despawn", number("despawn", entity, "entity id")) end
+function tankyard.set_match_rules(rules)
+  emit("set_match_rules", check("table", rules, "set_match_rules", "rules"))
+end
 function tankyard.award(tank, xp, score)
   emit("award", id("award", tank), number("award", xp or 0, "xp"), number("award", score or 0, "score"))
 end
@@ -347,7 +368,20 @@ function tankyard.hud(widget_id, widget, tank)
     packed_color("hud", widget.title_color, "title_color"),
     optional("string", widget.bar_style, "hud", "bar_style"),
     optional("string", widget.buttons, "hud", "buttons"),
-    board_colors(optional("table", widget.board, "hud", "board")))
+    board_colors(optional("table", widget.board, "hud", "board")),
+    optional("number", widget.duration, "hud", "duration"))
+end
+
+-- A timed screen card. Players can drag it by its grip.
+function tankyard.toast(widget_id, widget, tank)
+  if widget == nil then return tankyard.hud(widget_id, nil, tank) end
+  check("table", widget, "toast", "widget")
+  if widget.pin ~= nil then error("tankyard.toast: toasts stay on the screen", 2) end
+  local card = table.clone(widget)
+  card.style = "card"
+  card.y = card.y or 0.28
+  card.duration = card.duration or 5
+  tankyard.hud(widget_id, card, tank)
 end
 
 -- Definitions (load phase only; ignored while a round is running) ------------
@@ -378,6 +412,18 @@ end
 function tankyard.mode_name(name)
   check("string", name, "mode_name", "name")
   if defining then definitions.mode_name = name end
+end
+function tankyard.custom_round(name, teams, manual_respawns)
+  check("string", name, "custom_round", "name")
+  teams = optional("number", teams, "custom_round", "teams") or 0
+  manual_respawns = optional("boolean", manual_respawns, "custom_round", "manual respawns") or false
+  if teams ~= 0 and teams ~= 2 and teams ~= 4 then
+    error("tankyard.custom_round: choose 0, 2, or 4 teams", 2)
+  end
+  if defining then
+    definitions.mode_name = name
+    definitions.scripted_round = { teams = teams, manual_respawns = manual_respawns }
+  end
 end
 
 -- The main menu, interface colors and wording on the player's machine. Later
@@ -418,13 +464,13 @@ function host.dispatch(event_name, event)
       local timer = timers[index]
       if tick % timer.ticks == 0 then timer.handler(tick) end
     end
+    while delayed[1] and delayed[1].due <= tick do
+      table.remove(delayed, 1).handler(tick)
+    end
+    if #timers == 0 and #delayed == 0 and not handlers.tick then
+      native.listen("tick", false)
+    end
   end
-end
-function host.events()
-  local names = {}
-  for name in pairs(handlers) do names[#names + 1] = name end
-  if #timers > 0 then names[#names + 1] = "tick" end
-  return names
 end
 function host.definitions() return definitions end
 -- One tank's query table. A constructor with constant keys builds it far

@@ -112,6 +112,12 @@ pub struct WorldConfig {
     /// Host-only: clients follow the wave from the match state.
     #[serde(skip)]
     pub boss_rush: Vec<BossKind>,
+    /// Host scripts supply objectives, encounter timing, and the end of the round.
+    #[serde(skip)]
+    pub scripted_round: bool,
+    /// The host script decides when to respawn downed tanks.
+    #[serde(skip)]
+    pub scripted_respawns: bool,
 }
 /// The bosses a Boss Rush fights unless the host picks its own.
 pub const CLASSIC_RUSH: [BossKind; 6] = [
@@ -149,6 +155,8 @@ impl Default for WorldConfig {
             map: "open".into(),
             id_base: 0,
             boss_rush: Vec::new(),
+            scripted_round: false,
+            scripted_respawns: false,
         }
     }
 }

@@ -301,7 +301,7 @@ impl App {
         menu.load_boss_rush(&settings);
         let ready = mod_library::ready_paths(&settings);
         menu.held_mods(&ready.held, ready.missing);
-        match mod_library::load(&ready.paths) {
+        match mod_library::load(&ready.sources) {
             Ok(loaded) => {
                 graphics::load(&loaded.bundle.textures, settings.anisotropic_filtering);
                 ui::set_presentation(&loaded.presentation);
@@ -960,12 +960,12 @@ impl App {
     }
     /// Enabled packs that passed review or were confirmed by the player.
     /// Anything held back is reported on the menu instead of loading.
-    fn ready_mods(&mut self) -> Vec<std::path::PathBuf> {
+    fn ready_mods(&mut self) -> Vec<tankyard_mods::PackSource> {
         let ready = mod_library::ready_paths(&self.settings);
         if !ready.held.is_empty() {
             self.menu.held_mods(&ready.held, ready.missing);
         }
-        ready.paths
+        ready.sources
     }
     /// Archives dropped onto the window are imported and reviewed.
     fn dropped_files(&mut self) {
@@ -2449,6 +2449,7 @@ impl App {
                 // Widgets pinned over the arena sit under the HUD, and leave
                 // the pointer to it where they meet.
                 let widgets = session.mod_hud();
+                hud_widgets::sync_round(snapshot.match_state.round);
                 let place = |pin| session.pin_place(&self.view, self.accumulator / DT, pin);
                 let pointing = !self.paused && !self.menu_over_game;
                 let input_allowed = ui::interactive();

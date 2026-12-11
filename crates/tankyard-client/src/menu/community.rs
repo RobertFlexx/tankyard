@@ -143,7 +143,7 @@ impl Menu {
                 s * 0.7,
             ) {
                 let server = server.clone();
-                let server_mods = crate::mod_library::ready_paths(settings).paths;
+                let server_mods = crate::mod_library::ready_paths(settings).sources;
                 let saved = self
                     .host_setup(server_mods)
                     .and_then(|(config, mods)| {

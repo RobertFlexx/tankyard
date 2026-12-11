@@ -56,7 +56,7 @@ impl Editor {
             return;
         }
         let ready = crate::mod_library::editor_paths(settings);
-        let plugins = Plugins::load(&ready.paths);
+        let plugins = Plugins::load_sources(&ready.sources);
         for error in &plugins.errors {
             log::warn!("workshop plugin: {error}");
         }

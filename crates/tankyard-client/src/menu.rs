@@ -164,6 +164,7 @@ pub struct Menu {
     mod_review: Option<usize>,
     mod_viewer: Option<crate::mod_viewer::Viewer>,
     mod_trust: bool,
+    mod_review_scroll: usize,
     mod_scroll: usize,
     mod_scroll_fraction: f32,
     /// The pack shown in the Mods page's detail pane.
@@ -172,7 +173,7 @@ pub struct Menu {
     /// The system file chooser, while it is open.
     mod_chooser: Option<crate::file_dialog::Pending>,
     /// The pack whose Remove button was pressed once and awaits a second press.
-    mod_remove: Option<String>,
+    mod_remove: Option<std::path::PathBuf>,
     /// Ask for staff pack passwords on the next frame.
     pub staff_unlock: bool,
     /// A staff pack was disabled, so tools must reload their keys.
@@ -271,6 +272,7 @@ impl Menu {
             mod_review: None,
             mod_viewer: None,
             mod_trust: false,
+            mod_review_scroll: 0,
             mod_scroll: 0,
             mod_scroll_fraction: 0.,
             mod_selected: 0,
@@ -1065,7 +1067,7 @@ fn mod_status(entry: &crate::mod_library::Entry, settings: &Settings) -> (&'stat
             ("Unlocked", accent())
         }
         _ if entry.staff.is_some() && enabled => ("Locked", warm_text_color()),
-        Verdict::Clean if enabled => ("Enabled", accent()),
+        _ if enabled && entry.approved(settings) => ("Enabled", accent()),
         Verdict::Clean => ("Reviewed", Color::new(0.30, 0.64, 0.30, 1.0)),
         Verdict::Review if entry.approved(settings) => ("Accepted", warm_text_color()),
         Verdict::Review => ("Needs review", warm_text_color()),

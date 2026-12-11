@@ -84,6 +84,119 @@ fn system_interfaces_are_absent() {
 }
 
 #[test]
+fn requires_cache_false_and_keep_the_original_error_on_retry() {
+    let mut scripts = pack(
+        r#"
+        assert(require("false_value") == false)
+        assert(require("false_value") == false)
+        for _ = 1, 2 do
+          local ok, err = pcall(require, "broken")
+          assert(not ok and string.find(tostring(err), "module error"), tostring(err))
+        end
+        local ok, err = pcall(require, "cycle")
+        assert(not ok and string.find(tostring(err), "requires itself"), tostring(err))
+    "#,
+    );
+    scripts
+        .sources
+        .insert("false_value.lua".into(), "return false".into());
+    scripts
+        .sources
+        .insert("broken.lua".into(), "error('module error')".into());
+    scripts
+        .sources
+        .insert("cycle.lua".into(), "return require('cycle')".into());
+    LuaPlugin::new(&info("requires"), &scripts, &Content::builtin(), 1).unwrap();
+}
+
+#[test]
+fn scheduled_callbacks_expire_toasts_and_emit_round_end_once() {
+    let source = r#"
+        tankyard.on("round_start", function()
+          local pilot = tankyard.players()[1]
+          tankyard.toast("briefing", {text = "HP | shield", duration = 0.25}, pilot.id)
+          tankyard.hud("briefing", {text = "Everyone", choices = {"Shared"}})
+          tankyard.on("choice", function(event)
+            assert(event.name == "briefing")
+            local rules = tankyard.rules()
+            rules.movement_multiplier = 1.5
+            tankyard.set_match_rules(rules)
+          end)
+          tankyard.after(18, function(tick)
+            assert(tick == 18)
+            tankyard.kill(pilot.id)
+          end)
+        end)
+        tankyard.on("death", function()
+          tankyard.finish_round(nil, "Finished from a death hook")
+        end)
+        tankyard.on("round_end", function()
+          assert(tankyard.arena().finished)
+          tankyard.toast("result", {text = "Done", duration = 0.25})
+          print("round ended once")
+        end)
+    "#;
+    let mut world = world();
+    let pilot = world.add_player("Pilot", false);
+    let friend = world.add_player("Friend", false);
+    let mut runtime = ModRuntime::default();
+    runtime
+        .install(Box::new(
+            LuaPlugin::new(&info("after"), &pack(source), &Content::builtin(), 1).unwrap(),
+        ))
+        .unwrap();
+    let step = |world: &mut World, runtime: &mut ModRuntime| {
+        world.step_with(|world| runtime.before_step(world));
+        runtime.after_step(world);
+    };
+    step(&mut world, &mut runtime);
+    let widgets = world.hud_for(pilot);
+    assert_eq!(widgets.len(), 2);
+    assert_ne!(widgets[0].menu, widgets[1].menu);
+    assert_eq!(world.hud_for(friend).len(), 1);
+    let shared = widgets.iter().find(|w| w.pickable()).unwrap();
+    assert!(world.choose(pilot, shared.menu, 0));
+    for _ in 0..15 {
+        step(&mut world, &mut runtime);
+    }
+    assert_eq!(world.config.rules.movement_multiplier, 1.5);
+    assert_eq!(world.hud_for(pilot).len(), 1, "timed card expired");
+    for _ in 0..10 {
+        step(&mut world, &mut runtime);
+    }
+    assert!(world.match_state.finished);
+    assert!(
+        world
+            .hud_for(pilot)
+            .iter()
+            .any(|widget| widget.text == "Done")
+    );
+    assert_eq!(
+        runtime
+            .log
+            .iter()
+            .filter(|s| s.contains("round ended once"))
+            .count(),
+        1
+    );
+    assert!(runtime.errors.is_empty(), "{:?}", runtime.errors);
+    let final_tick = world.tick;
+    for _ in 0..20 {
+        step(&mut world, &mut runtime);
+    }
+    assert_eq!(
+        world.tick, final_tick,
+        "the completed simulation stays frozen"
+    );
+    assert!(
+        !world
+            .hud_for(pilot)
+            .iter()
+            .any(|widget| widget.text == "Done")
+    );
+}
+
+#[test]
 fn precompiled_chunks_are_refused() {
     // A module file containing LuaJIT bytecode must not load.
     let mut scripts = pack(
